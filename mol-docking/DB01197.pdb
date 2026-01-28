@@ -1,0 +1,38 @@
+HEADER    PROTEIN                                 23-FEB-12   NONE
+TITLE     NULL                                                        
+COMPND    MOLECULE: 1197                                              
+SOURCE    NULL                                                        
+KEYWDS    NULL                                                        
+EXPDTA    NULL                                                        
+AUTHOR    Marvin                                                      
+REVDAT   1   23-FEB-12         0                                  
+HETATM    1  S   UNK     0       3.080  -3.018   0.000  0.00  0.00           S+0
+HETATM    2  O   UNK     0       7.081  -0.707   0.000  0.00  0.00           O+0
+HETATM    3  O   UNK     0       9.603   3.062   0.000  0.00  0.00           O+0
+HETATM    4  O   UNK     0       8.778   0.525   0.000  0.00  0.00           O+0
+HETATM    5  N   UNK     0       5.748   1.603   0.000  0.00  0.00           N+0
+HETATM    6  C   UNK     0       6.993   2.508   0.000  0.00  0.00           C+0
+HETATM    7  C   UNK     0       6.518   3.972   0.000  0.00  0.00           C+0
+HETATM    8  C   UNK     0       4.978   3.972   0.000  0.00  0.00           C+0
+HETATM    9  C   UNK     0       4.501   2.508   0.000  0.00  0.00           C+0
+HETATM   10  C   UNK     0       5.748   0.063   0.000  0.00  0.00           C+0
+HETATM   11  C   UNK     0       4.414  -0.707   0.000  0.00  0.00           C+0
+HETATM   12  C   UNK     0       8.458   2.032   0.000  0.00  0.00           C+0
+HETATM   13  C   UNK     0       4.414  -2.247   0.000  0.00  0.00           C+0
+HETATM   14  C   UNK     0       3.080   0.063   0.000  0.00  0.00           C+0
+CONECT    1   13                                                            
+CONECT    2   10                                                            
+CONECT    3   12                                                            
+CONECT    4   12                                                            
+CONECT    5    6    9   10                                                  
+CONECT    6    5    7   12                                                  
+CONECT    7    6    8                                                       
+CONECT    8    7    9                                                       
+CONECT    9    5    8                                                       
+CONECT   10    2    5   11                                                  
+CONECT   11   10   13   14                                                  
+CONECT   12    3    4    6                                                  
+CONECT   13    1   11                                                       
+CONECT   14   11                                                            
+MASTER        0    0    0    0    0    0    0    0   14    0   28    0
+END

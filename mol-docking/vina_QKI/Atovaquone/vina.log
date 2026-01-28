@@ -1,0 +1,45 @@
+#################################################################
+# If you used AutoDock Vina in your work, please cite:          #
+#                                                               #
+# O. Trott, A. J. Olson,                                        #
+# AutoDock Vina: improving the speed and accuracy of docking    #
+# with a new scoring function, efficient optimization and       #
+# multithreading, Journal of Computational Chemistry 31 (2010)  #
+# 455-461                                                       #
+#                                                               #
+# DOI 10.1002/jcc.21334                                         #
+#                                                               #
+# Please see http://vina.scripps.edu for more information.      #
+#################################################################
+
+Detected 32 CPUs
+WARNING: at low exhaustiveness, it may be impossible to utilize all CPUs
+Reading input ... done.
+Setting up the scoring function ... done.
+Analyzing the binding site ... done.
+Using random seed: -1050476336
+Performing search ... done.
+Refining results ... done.
+
+mode |   affinity | dist from best mode
+     | (kcal/mol) | rmsd l.b.| rmsd u.b.
+-----+------------+----------+----------
+   1        -12.0      0.000      0.000
+   2        -11.9      2.241      5.186
+   3        -10.7      9.743     10.422
+   4        -10.7      9.724     11.142
+   5        -10.2      9.117      9.856
+   6        -10.1     10.081     11.478
+   7         -9.9      9.956     11.194
+   8         -9.8     10.140     11.125
+   9         -9.7      6.737      9.806
+  10         -9.5      9.548     10.617
+  11         -9.4      5.060      5.783
+  12         -9.2      6.924      9.857
+  13         -9.1     10.829     11.859
+  14         -9.1     10.590     12.247
+  15         -8.8      5.215      8.126
+  16         -8.8      4.888      7.191
+  17         -8.8     10.245     11.399
+  18         -8.5      8.002     10.783
+Writing output ... done.

@@ -1,0 +1,62 @@
+HEADER    PROTEIN                                 04-NOV-19   NONE
+TITLE     NULL                                                        
+COMPND    NULL                                                        
+SOURCE    NULL                                                        
+KEYWDS    NULL                                                        
+EXPDTA    NULL                                                        
+AUTHOR    Marvin                                                      
+REVDAT   1   04-NOV-19         0                                  
+HETATM    1  C   UNK     0      -2.001  -0.774   0.000  0.00  0.00           C+0
+HETATM    2  C   UNK     0      -1.984  -2.313   0.000  0.00  0.00           C+0
+HETATM    3  C   UNK     0      -3.335  -0.004   0.000  0.00  0.00           C+0
+HETATM    4  C   UNK     0      -3.318  -3.100   0.000  0.00  0.00           C+0
+HETATM    5  C   UNK     0      -4.661  -0.791   0.000  0.00  0.00           C+0
+HETATM    6  C   UNK     0      -4.661  -2.330   0.000  0.00  0.00           C+0
+HETATM    7  C   UNK     0      -0.676  -0.004   0.000  0.00  0.00           C+0
+HETATM    8  O   UNK     0      -3.344   1.535   0.000  0.00  0.00           O+0
+HETATM    9  O   UNK     0      -3.318  -4.639   0.000  0.00  0.00           O+0
+HETATM   10  C   UNK     0       3.327   2.313   0.000  0.00  0.00           C+0
+HETATM   11  O   UNK     0      -0.650  -3.083   0.000  0.00  0.00           O+0
+HETATM   12  C   UNK     0       1.984   1.543   0.000  0.00  0.00           C+0
+HETATM   13  C   UNK     0      -0.676   1.535   0.000  0.00  0.00           C+0
+HETATM   14  C   UNK     0       0.667  -0.765   0.000  0.00  0.00           C+0
+HETATM   15  C   UNK     0       2.001   0.004   0.000  0.00  0.00           C+0
+HETATM   16  C   UNK     0       0.658   2.313   0.000  0.00  0.00           C+0
+HETATM   17  C   UNK     0       4.661   1.543   0.000  0.00  0.00           C+0
+HETATM   18  C   UNK     0       3.318   3.844   0.000  0.00  0.00           C+0
+HETATM   19  C   UNK     0       5.986   3.852   0.000  0.00  0.00           C+0
+HETATM   20  C   UNK     0       4.644   4.622   0.000  0.00  0.00           C+0
+HETATM   21  C   UNK     0       5.986   2.313   0.000  0.00  0.00           C+0
+HETATM   22 Cl   UNK     0       7.320   4.639   0.000  0.00  0.00          Cl+0
+HETATM   23  C   UNK     0      -5.995  -0.021   0.000  0.00  0.00           C+0
+HETATM   24  C   UNK     0      -5.995  -3.108   0.000  0.00  0.00           C+0
+HETATM   25  C   UNK     0      -7.320  -0.791   0.000  0.00  0.00           C+0
+HETATM   26  C   UNK     0      -7.320  -2.339   0.000  0.00  0.00           C+0
+CONECT    1    2    3    7                                                  
+CONECT    2    1    4   11                                                  
+CONECT    3    1    5    8                                                  
+CONECT    4    2    9    6                                                  
+CONECT    5    3    6   23                                                  
+CONECT    6    5   24    4                                                  
+CONECT    7    1   13   14                                                  
+CONECT    8    3                                                            
+CONECT    9    4                                                            
+CONECT   10   12   17   18                                                  
+CONECT   11    2                                                            
+CONECT   12   10   15   16                                                  
+CONECT   13    7   16                                                       
+CONECT   14    7   15                                                       
+CONECT   15   12   14                                                       
+CONECT   16   13   12                                                       
+CONECT   17   10   21                                                       
+CONECT   18   10   20                                                       
+CONECT   19   20   22   21                                                  
+CONECT   20   19   18                                                       
+CONECT   21   17   19                                                       
+CONECT   22   19                                                            
+CONECT   23    5   25                                                       
+CONECT   24    6   26                                                       
+CONECT   25   23   26                                                       
+CONECT   26   25   24                                                       
+MASTER        0    0    0    0    0    0    0    0   26    0   58    0
+END
