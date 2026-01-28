@@ -1,0 +1,123 @@
+library(Seurat)
+library(Matrix)
+library(dplyr)
+library(ggplot2)
+
+# ==============================================================================
+# 1. 定义一个通用的读取函数 (避免重复写代码)
+# ==============================================================================
+# 这个函数会手动读取三个文件，不依赖 Read10X
+load_sc_data <- function(dir_path, project_name) {
+  
+  # 构建完整路径
+  mtx_path <- file.path(dir_path, "matrix.mtx")
+  genes_path <- file.path(dir_path, "genes.tsv")
+  barcodes_path <- file.path(dir_path, "barcodes.tsv")
+  
+  # 1. 读取矩阵
+  if (!file.exists(mtx_path)) stop(paste("找不到文件:", mtx_path))
+  counts <- readMM(mtx_path)
+  
+  # 2. 读取基因名 (genes.tsv)
+  # header = FALSE 表示没有表头
+  genes <- read.delim(genes_path, header = FALSE, stringsAsFactors = FALSE)
+  
+  # 3. 读取细胞名 (barcodes.tsv)
+  barcodes <- read.delim(barcodes_path, header = FALSE, stringsAsFactors = FALSE)
+  
+  # 4. 赋值行列名
+  # make.unique 处理重复的基因名 (比如有两个基因都叫 GAPDH)
+  rownames(counts) <- make.unique(genes$V1)
+  colnames(counts) <- barcodes$V1
+  
+  # 5. 创建 Seurat 对象
+  obj <- CreateSeuratObject(counts = counts, project = project_name, min.cells = 3, min.features = 200)
+  obj$group <- project_name # 添加分组列
+  
+  return(obj)
+}
+
+# ==============================================================================
+# 2. 使用上面的函数读取数据
+# ==============================================================================
+# 请确保您的文件夹名字和这里一致
+# 如果文件夹在其他地方，请写完整路径，例如 "D:/Research/Data/DMSO_data"
+
+dmso <- load_sc_data("DMSO_data", "DMSO")
+osi <- load_sc_data("Osi_data", "Osi")
+
+print("数据读取成功！")
+print(dmso)
+print(osi)
+
+# ==============================================================================
+# 3. 整合分析 (Integration)
+# ==============================================================================
+
+# 合并列表
+obj.list <- list(dmso, osi)
+
+# 标准化与寻找高变基因
+obj.list <- lapply(X = obj.list, FUN = function(x) {
+    x <- NormalizeData(x)
+    x <- FindVariableFeatures(x, selection.method = "vst", nfeatures = 2000)
+})
+
+# 寻找整合锚点 (这一步可能需要几分钟)
+features <- SelectIntegrationFeatures(object.list = obj.list)
+anchors <- FindIntegrationAnchors(object.list = obj.list, anchor.features = features)
+
+# 创建整合对象
+pc9.combined <- IntegrateData(anchorset = anchors)
+
+# ==============================================================================
+# 4. 降维与绘图
+# ==============================================================================
+DefaultAssay(pc9.combined) <- "integrated"
+
+# 标准流程
+pc9.combined <- ScaleData(pc9.combined, verbose = FALSE)
+pc9.combined <- RunPCA(pc9.combined, npcs = 30, verbose = FALSE)
+pc9.combined <- RunUMAP(pc9.combined, reduction = "pca", dims = 1:30)
+pc9.combined <- FindNeighbors(pc9.combined, reduction = "pca", dims = 1:30)
+pc9.combined <- FindClusters(pc9.combined, resolution = 0.5)
+
+# 绘图：Split View (左右对比)
+p_final <- DimPlot(pc9.combined, reduction = "umap", split.by = "group", label = TRUE) + 
+           ggtitle("PC9 DMSO vs Osi (Integrated)")
+
+print(p_final)
+
+# 保存
+ggsave("PC9_Integrated_Corrected.pdf", plot = p_final, width = 12, height = 6)
+
+#
+==============================================================================
+# 5. 绘制亚群比例改变柱状图
+# ==============================================================================
+
+library(ggplot2)
+library(dplyr)
+
+# 假设您的整合对象叫 pc9.combined
+# 1. 计算每个 Cluster 在各组中的细胞数量和比例
+cell_stats <- pc9.combined@meta.data %>%
+  group_by(group, seurat_clusters) %>%
+  summarise(n = n()) %>%
+  mutate(freq = n / sum(n))
+
+# 2. 绘制比例堆叠图 (Stacked Bar Plot)
+p_prop <- ggplot(cell_stats, aes(x = group, y = freq, fill = seurat_clusters)) +
+  geom_bar(stat = "identity", position = "fill") +
+  labs(title = "Cell Proportion per Cluster", 
+       x = "Group", y = "Proportion", fill = "Cluster") +
+  theme_minimal() +
+  scale_y_continuous(labels = scales::percent) # Y轴显示百分比
+
+print(p_prop)
+
+# 保存图片
+ggsave("PC9_Cluster_Proportion.pdf", plot = p_prop, width = 6, height = 5)
+
+# 3. 查看具体数据 (直接打印出来看一眼)
+print(cell_stats)

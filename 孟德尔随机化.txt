@@ -1,0 +1,326 @@
+# 如果缺少包，请取消注释以下行进行安装
+# install.packages("remotes")
+# remotes::install_github("MRCIEU/TwoSampleMR")
+# install.packages(c("dplyr", "data.table", "stringr"))
+# BiocManager::install("biomaRt", update = FALSE, ask = FALSE)
+
+# ==============================================================================
+# V10.0 MR分析 - 更换 Outcome GWAS + 地毯式搜索版
+# ==============================================================================
+library(TwoSampleMR)
+library(dplyr)
+library(data.table)
+library(biomaRt)
+library(stringr)
+library(httr)
+library(jsonlite)
+
+# ==============================================================================
+# 1. Token 设置（用之前去https://api.opengwas.io/profile/申请新的）
+# ==============================================================================
+part1 <- "eyJhbGciOiJSUzI1NiIsImtpZCI6ImFwaS1qd3QiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJhcGkub3Blbmd3YXMuaW8iLCJhdWQiOiJhcGkub3Blbmd3YXMuaW8iLCJzdWIiOiJ6aG91em9uZ2ppYW5nNTFAZ21haWwuY29tIiwiaWF0IjoxNzY2ODg0OTcyLCJleHAiOjE3NjgwOTQ1NzJ9."
+part2 <- "VeYgr-0s5LslQZ9cAxZuhr_g7S_BHQwRJSw1zjU9DRHXnV8TALJFn8JZ_hA-LHcAp7kmdfzYILuVunJ_7VnrmrGCq2FBPgtuTtFNboPj8bk0JayS7xH07eIYpMw5UB3d3iL0zXjGXdEcMV0HLmcJkHUQLIsnIjXvDtWCd85KMWWal5WuZCGD1FTBp3iZEu3ruISKn6aux9sJafCbxugBx8iNfXZd8dzvoTmdPA6gyFJtBBlh5N84iaZS8yfNUuscT_8lhm6XTz3DdVU8bq8x7tEUX-1AGBZ5DsBU8IKnz1mDvq9S9pdeFm8qQlXoXy2qpfoRNHYPpGRvoi6THDFZ6A"
+my_token <- paste0(part1, part2)
+
+# ==============================================================================
+# 2. 核心手动函数 (Manual HTTP Functions)
+# ==============================================================================
+
+# --- A. 手动 Clumping ---
+manual_clump_http <- function(dat, token, clump_r2=0.01, clump_kb=10000) {
+  message(paste0("   正在执行 Clumping (r2=", clump_r2, ")..."))
+  url <- "https://api.opengwas.io/api/ld/clump"
+  body_data <- list(
+    options = list(r2 = clump_r2, kb = clump_kb, pop = "EUR"),
+    rsid = dat$SNP,
+    pval = dat$pval.exposure
+  )
+  
+  for(i in 1:3) { # 重试3次
+    tryCatch({
+      response <- POST(url, body = body_data, encode = "json",
+                       add_headers(Authorization = paste("Bearer", token)), timeout(120))
+      if (status_code(response) == 200) {
+        res_json <- fromJSON(content(response, "text", encoding = "UTF-8"))
+        if (length(res_json) == 0) return(NULL)
+        keep_snps <- unlist(res_json)
+        return(dat %>% filter(SNP %in% keep_snps))
+      }
+      Sys.sleep(3)
+    }, error = function(e) Sys.sleep(3))
+  }
+  return(NULL)
+}
+
+# --- B. 手动提取 Outcome ---
+manual_extract_outcome_http <- function(snps, outcomes, token) {
+  url <- "https://api.opengwas.io/api/associations"
+  body_data <- list(id = outcomes, variant = snps)
+  
+  for(i in 1:3) {
+    tryCatch({
+      response <- POST(url, body = body_data, encode = "json",
+                       add_headers(Authorization = paste("Bearer", token)), timeout(60))
+      if (status_code(response) == 200) {
+        res_json <- fromJSON(content(response, "text", encoding = "UTF-8"))
+        if (length(res_json) == 0) return(NULL)
+        res_df <- as.data.frame(res_json)
+        if (nrow(res_df) == 0) return(NULL)
+        
+        # 标准化列名
+        return(res_df %>%
+                 rename(SNP = rsid, beta.outcome = beta, se.outcome = se, pval.outcome = p,
+                        effect_allele.outcome = ea, other_allele.outcome = nea, 
+                        eaf.outcome = eaf, id.outcome = id) %>%
+                 mutate(outcome = id.outcome) %>%
+                 select(SNP, beta.outcome, se.outcome, pval.outcome, effect_allele.outcome, 
+                        other_allele.outcome, eaf.outcome, id.outcome, outcome))
+      }
+      Sys.sleep(2)
+    }, error = function(e) Sys.sleep(2))
+  }
+  return(NULL)
+}
+
+# --- C. 手动获取所有代理 SNP ---
+manual_get_all_proxies <- function(snp, token, r2_thresh = 0.4) {
+  url <- paste0("https://api.opengwas.io/api/ld/ref/EUR/", snp)
+  
+  for(i in 1:3) {
+    tryCatch({
+      response <- GET(url, query = list(r2 = r2_thresh),
+                      add_headers(Authorization = paste("Bearer", token)), timeout(30))
+      if (status_code(response) == 200) {
+        res_json <- fromJSON(content(response, "text", encoding = "UTF-8"))
+        if (length(res_json) == 0) return(NULL)
+        proxies <- as.data.frame(res_json)
+        if (nrow(proxies) > 0) {
+          if ("variation2" %in% names(proxies)) proxies$rsid <- proxies$variation2
+          return(proxies %>% filter(rsid != snp) %>% arrange(desc(r2)))
+        }
+        return(NULL)
+      }
+      Sys.sleep(2)
+    }, error = function(e) Sys.sleep(2))
+  }
+  return(NULL)
+}
+
+# --- D. 地毯式匹配 Outcome ---
+extract_outcome_carpet_search <- function(snps, outcomes, token, r2_thresh = 0.4) {
+  # 1. 精确匹配
+  message("   [1/3] 尝试精确匹配...")
+  res_exact <- manual_extract_outcome_http(snps, outcomes, token)
+  
+  found_snps <- c()
+  if (!is.null(res_exact)) found_snps <- unique(res_exact$SNP)
+  missing_snps <- setdiff(snps, found_snps)
+  
+  if (length(missing_snps) == 0) {
+    message("   -> 所有 SNP 均精确匹配成功。")
+    return(list(dat = res_exact, proxies = NULL))
+  }
+  
+  # 2. 地毯式搜索代理
+  message(paste0("   [2/3] 对 ", length(missing_snps), " 个缺失 SNP 进行地毯式搜索 (r2 > ", r2_thresh, ")..."))
+  
+  proxy_map <- list() # 记录映射
+  final_proxy_results <- list() # 记录结果数据框
+  
+  for (snp in missing_snps) {
+    Sys.sleep(1) 
+    # 获取该 SNP 的所有符合条件的代理
+    all_proxies <- manual_get_all_proxies(snp, token, r2_thresh)
+    
+    if (!is.null(all_proxies) && nrow(all_proxies) > 0) {
+      message(paste0("      🔍 ", snp, ": 找到 ", nrow(all_proxies), " 个潜在代理，正在逐一试探 Outcome..."))
+      
+      # 将这些代理 SNP 分批次去 Outcome 查询 (避免 URL 过长)
+      # 这里简单起见，一次查所有
+      candidates <- all_proxies$rsid
+      
+      # 查询 Outcome
+      res_candidates <- manual_extract_outcome_http(candidates, outcomes, token)
+      
+      if (!is.null(res_candidates) && nrow(res_candidates) > 0) {
+        # 找到了！挑选 R2 最高的那个
+        # 将 Outcome 结果与 Proxy 信息合并，按 R2 排序
+        res_candidates <- res_candidates %>% 
+          inner_join(all_proxies, by = c("SNP" = "rsid")) %>%
+          arrange(desc(r2))
+        
+        # 取第一名 (R2 最高的有效代理)
+        best_match <- res_candidates[1, ]
+        best_proxy_snp <- best_match$SNP
+        best_r2 <- best_match$r2
+        
+        message(paste0("      ✅ 成功！", snp, " -> 替换为 -> ", best_proxy_snp, " (r2=", round(best_r2, 2), ")"))
+        
+        # 记录
+        proxy_map[[snp]] <- best_proxy_snp
+        # 清理掉辅助列 r2, variation1 等，只保留 outcome 格式
+        clean_res <- best_match %>% select(SNP, beta.outcome, se.outcome, pval.outcome, effect_allele.outcome, other_allele.outcome, eaf.outcome, id.outcome, outcome)
+        final_proxy_results[[snp]] <- clean_res
+        
+      } else {
+        message(paste0("      ❌ ", snp, ": 所有 ", nrow(all_proxies), " 个代理在 Outcome 中均不存在。"))
+      }
+    } else {
+      message(paste0("      ⚠️ ", snp, ": 无符合条件(r2>", r2_thresh, ")的代理 SNP。"))
+    }
+  }
+  
+  # 合并结果
+  combined_dat <- res_exact
+  if (length(final_proxy_results) > 0) {
+    proxy_dat <- bind_rows(final_proxy_results)
+    combined_dat <- bind_rows(combined_dat, proxy_dat)
+  }
+  
+  # 生成映射表
+  final_map <- NULL
+  if (length(proxy_map) > 0) {
+    final_map <- data.frame(original_snp = names(proxy_map), proxy_snp = unlist(proxy_map), stringsAsFactors = FALSE)
+  }
+  
+  return(list(dat = combined_dat, proxy_map = final_map))
+}
+
+# --- E. 辅助函数 ---
+standardize_columns <- function(df) {
+  cols <- names(df)
+  if (!"pval" %in% cols) {
+    p_idx <- grep("^(p|p[._-]?val|p[._-]?value)$", cols, ignore.case = TRUE)
+    if (length(p_idx) > 0) setnames(df, cols[p_idx[1]], "pval")
+  }
+  if (!"SNP" %in% cols) {
+    snp_idx <- grep("^(snp|rsid|variant.*)$", cols, ignore.case = TRUE)
+    if (length(snp_idx) > 0) setnames(df, cols[snp_idx[1]], "SNP")
+  }
+  return(df)
+}
+
+get_gene_coords <- function(gene_list) {
+  tryCatch({
+    ensembl <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl", host = "https://grch37.ensembl.org") 
+    coords <- getBM(attributes = c("hgnc_symbol", "chromosome_name", "start_position"), filters = "hgnc_symbol", values = gene_list, mart = ensembl)
+    coords$chromosome_name <- as.character(coords$chromosome_name)
+    return(coords)
+  }, error = function(e) return(NULL))
+}
+
+# ==============================================================================
+# 3. 主分析流程
+# ==============================================================================
+#### [重要] 这里使用您在日志中显示的最新文件名###
+exposure_files <- c("Exposion_cluster4_processed_R.CSV", "Exposion_cluster2_processed_R.csv") 
+
+##### [重要] 替换为新的 Outcome ID
+outcome_ids <- c("ieu-a-966", "ebi-a-GCST005837")
+
+# --- 关键参数 ---
+pval_threshold <- 5e-5     # 1. 保持放宽 Exposure P值
+cis_window <- 1000000
+f_stat_threshold <- 10
+clump_r2 <- 0.01           # 2. 保持放宽 Clumping 独立性
+clump_kb <- 10000
+proxy_r2_thresh <- 0.4     # 3. 保持大幅放宽代理 R2
+
+all_res <- list()
+
+for (exp_file in exposure_files) {
+  message(paste0("\n>>> 正在处理文件: ", exp_file))
+  
+  if (!file.exists(exp_file)) { message("文件不存在"); next }
+  
+  dat <- fread(exp_file)
+  dat <- standardize_columns(dat)
+  if (!"pval" %in% names(dat)) { message("错误: 找不到 Pval 列"); next }
+  if ("chr" %in% names(dat)) dat$chr_clean <- str_replace(as.character(dat$chr), "chr", "")
+  
+  # 2. 筛选
+  dat <- dat %>% filter(pval < pval_threshold)
+  if (nrow(dat) == 0) { message("   无显著 SNP (放宽后)。"); next }
+  
+  # 3. 距离筛选
+  message("   执行距离筛选...")
+  gene_coords <- get_gene_coords(unique(dat$Gene))
+  if (!is.null(gene_coords) && "chr_clean" %in% names(dat)) {
+    dat <- dat %>% inner_join(gene_coords, by = c("Gene" = "hgnc_symbol")) %>%
+      filter(chr_clean == chromosome_name) %>%
+      mutate(distance = abs(position - start_position)) %>%
+      filter(distance < cis_window)
+    message(paste0("   符合 cis-eQTL 的 SNP 数: ", nrow(dat)))
+  } else { message("   (跳过距离筛选)") }
+  
+  if (nrow(dat) == 0) next
+  
+  # 4. 格式化
+  dat <- as.data.frame(dat)
+  exposure_dat <- format_data(dat, type = "exposure", phenotype_col = "Gene", snp_col = "SNP", beta_col = "beta", se_col = "se", effect_allele_col = "effect_allele", other_allele_col = "other_allele", pval_col = "pval", eaf_col = "eaf_dummy", chr_col = "chr_clean", pos_col = "position")
+  
+  # 5. Clumping
+  exposure_dat <- manual_clump_http(exposure_dat, my_token, clump_r2, clump_kb)
+  
+  if (is.null(exposure_dat) || nrow(exposure_dat) == 0) {
+    message("   ❌ Clumping 后无剩余 SNP。")
+    next
+  }
+  message(paste0("   ✅ Clumping 成功！剩余独立 SNP: ", nrow(exposure_dat)))
+  
+  # 6. F值筛选
+  exposure_dat$F_stat <- (exposure_dat$beta.exposure^2) / (exposure_dat$se.exposure^2)
+  exposure_dat <- exposure_dat %>% filter(F_stat > f_stat_threshold) %>%
+    group_by(id.exposure) %>% arrange(pval.exposure) %>% slice(1) %>% ungroup()
+  
+  if (nrow(exposure_dat) == 0) next
+  
+  # 7. 提取 Outcome (地毯式搜索)
+  extract_res <- extract_outcome_carpet_search(exposure_dat$SNP, outcome_ids, my_token, r2_thresh = proxy_r2_thresh)
+  outcome_dat <- extract_res$dat
+  proxy_map <- extract_res$proxy_map
+  
+  if (is.null(outcome_dat) || nrow(outcome_dat) == 0) {
+    message("   ❌ 最终未找到匹配。")
+    next
+  }
+  
+  # 8. 代理替换
+  if (!is.null(proxy_map) && nrow(proxy_map) > 0) {
+    message("   -> 更新 Exposure 数据以匹配代理 SNP...")
+    for (i in 1:nrow(proxy_map)) {
+      orig <- proxy_map$original_snp[i]
+      prox <- proxy_map$proxy_snp[i]
+      exposure_dat$SNP[exposure_dat$SNP == orig] <- prox
+    }
+  }
+  
+  message(paste0("   成功提取到 ", nrow(outcome_dat), " 条 Outcome 记录。"))
+  
+  # 9. MR 分析
+  message("   执行 Harmonise 与 MR 分析...")
+  dat_harmonised <- harmonise_data(exposure_dat, outcome_dat, action = 2)
+  res <- mr(dat_harmonised, method_list = c("mr_wald_ratio"))
+  
+  if (nrow(res) > 0) {
+    res$Source_File <- exp_file
+    all_res[[exp_file]] <- res
+  }
+}
+
+# ==============================================================================
+# 4. 结果输出
+# ==============================================================================
+if (length(all_res) > 0) {
+  final_res <- bind_rows(all_res)
+  final_res$FDR <- p.adjust(final_res$pval, method = "fdr")
+  sig_res <- final_res %>% filter(FDR < 0.05)
+  
+  write.csv(final_res, "MR_Final_Results_V10.csv", row.names = FALSE)
+  write.csv(sig_res, "MR_Significant_Results_V10_FDR0.05.csv", row.names = FALSE)
+  
+  message("\n🎉 V10.0 分析全部完成！")
+  print(head(sig_res))
+} else {
+  message("\n⚠️ 依然未产生结果？这可能说明您的这些基因与所选的肺癌数据确实没有强因果关联，或者受到数据覆盖度的限制。")
+}

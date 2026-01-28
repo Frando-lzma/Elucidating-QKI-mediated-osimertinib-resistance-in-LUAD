@@ -1,0 +1,176 @@
+# ==============================================================================
+# ==============================================================================
+# ⚠️ 衔接点：在此处接续上文的 Seurat 分析（UMAP2）
+
+# 7. Seurat -> Monocle3 对象转换 (智能兼容版)
+
+message("正在准备数据提取...")
+
+# --- 1. 智能处理图层合并 ---
+# 逻辑：只有当对象是 Seurat V5 且使用的是 "Assay5" 这种分层结构时，才需要 JoinLayers。
+# 如果是 "Assay" (旧结构)，说明数据已经在一起了，直接跳过即可。
+
+if (packageVersion("Seurat") >= "5.0.0" && inherits(pc9[["RNA"]], "Assay5")) {
+  message("检测到 Seurat V5 分层数据，正在合并图层...")
+  pc9 <- JoinLayers(pc9)
+} else {
+  message("检测到 V3/V4 格式数据或非分层结构，无需合并图层，直接继续。")
+}
+
+# --- 2. 提取数据矩阵 (兼容性修正) ---
+# 尝试使用 layers 提取，如果失败则回退到旧版 slot 提取方式
+data_matrix <- tryCatch({
+  # 方案 A: Seurat V5 标准写法
+  GetAssayData(pc9, assay = "RNA", layer = "counts")
+}, error = function(e) {
+  # 方案 B: 旧版写法 (针对 Assay 类对象)
+  message("尝试使用旧版方式提取 Counts...")
+  GetAssayData(pc9, assay = "RNA", slot = "counts")
+})
+
+# --- 3. 提取细胞与基因元数据 (保持不变) ---
+cell_metadata <- pc9@meta.data
+gene_metadata <- data.frame(gene_short_name = rownames(data_matrix), 
+                            row.names = rownames(data_matrix))
+
+# --- 4. 构建 Monocle3 对象 ---
+cds <- new_cell_data_set(expression_data = data_matrix,
+                         cell_metadata = cell_metadata,
+                         gene_metadata = gene_metadata)
+
+message("✅ Monocle3 对象构建成功！请继续运行步骤 8 (迁移降维结果)。")
+
+# ==============================================================================
+# 8. 迁移 Seurat 的降维结果 (无缝衔接 Harmony)
+# ==============================================================================
+
+# 8.1 迁移 Harmony 坐标 -> 放入 CDS 的 PCA 插槽
+# 原理：Monocle3 做轨迹分析通常先做 PCA 初始化 UMAP。
+# 我们把 Seurat 跑好的 "Harmony 去批次坐标" 骗 Monocle 说这是 "PCA"，
+# 这样 Monocle 就会基于去批次的数据画轨迹，而不是基于原始数据的 PCA。
+if ("harmony" %in% names(pc9@reductions)) {
+  harmony_coords <- Embeddings(pc9, reduction = "harmony")
+  
+  # 确保细胞顺序一致
+  harmony_coords <- harmony_coords[colnames(cds), ]
+  reducedDims(cds)$PCA <- harmony_coords
+} else {
+  stop("错误：Seurat 对象中找不到 Harmony 降维结果，请确保上文 RunHarmony 已运行！")
+}
+
+# 8.2 迁移 Seurat 已经算好的 UMAP 坐标
+# 这样保证 Monocle 画出来的图和 Seurat 画出来的图形状一模一样
+if ("umap" %in% names(pc9@reductions)) {
+  umap_coords <- Embeddings(pc9, reduction = "umap")
+  umap_coords <- umap_coords[colnames(cds), ]
+  reducedDims(cds)$UMAP <- umap_coords
+}
+
+
+# ==============================================================================
+# 9. Monocle3 轨迹推断 (修正版：强制连接所有细胞)
+# ==============================================================================
+message("正在学习细胞轨迹...")
+
+# 9.1 聚类 (Cluster)
+# 保持低分辨率，有助于大体结构的识别
+cds <- cluster_cells(cds, resolution = 0.002) 
+
+# 9.2 学习轨迹图 (Learn Graph) - 【关键修改】
+# 添加 use_partition = FALSE，强制将所有断开的 cluster 连入同一个轨迹
+# 添加 close_loop = FALSE，防止在这个线性进化过程中出现不合理的环路
+cds <- learn_graph(cds, use_partition = FALSE, close_loop = FALSE)
+
+# 9.3 绘图检查
+p_traj_group <- plot_cells(cds,
+                           color_cells_by = "group", 
+                           label_groups_by_cluster = FALSE,
+                           label_leaves = FALSE,
+                           label_branch_points = FALSE,
+                           graph_label_size = 3) +
+                ggtitle("PC9 Resistance Trajectory (Global Connection)")
+
+print(p_traj_group)
+
+# 接下来正常运行 Step 10 (计算拟时序) 即可
+# 由于图连通了，order_cells 就能算出一整套连贯的拟时序，原本灰色的点会变成黄色
+# ==============================================================================
+# 10. 定义起点并计算拟时序 (全自动寻找 DMSO 起点)
+# ==============================================================================
+
+# 定义自动寻找起点的函数
+get_earliest_principal_node <- function(cds, group_col = "group", start_group = "DMSO"){
+  # 1. 找到所有属于起始组(DMSO)的细胞 ID
+  cell_ids <- which(colData(cds)[, group_col] == start_group)
+  
+  # 2. 找到这些细胞在轨迹图上最近的节点
+  closest_vertex <- cds@principal_graph_aux[["UMAP"]]$pr_graph_cell_proj_closest_vertex
+  closest_vertex <- as.matrix(closest_vertex[colnames(cds), ])
+  
+  # 3. 统计哪个节点聚集了最多的起始细胞，选它做 Root
+  root_pr_nodes <- igraph::V(principal_graph(cds)[["UMAP"]])$name[as.numeric(names(which.max(table(closest_vertex[cell_ids,]))))]
+  
+  return(root_pr_nodes)
+}
+
+message("正在计算拟时序 (Pseudotime)...")
+
+# 执行自动寻找起点
+# 确保 group 列里有 "DMSO" 这个名字，否则会报错
+root_node <- get_earliest_principal_node(cds, group_col = "group", start_group = "DMSO")
+
+# 计算拟时序
+cds <- order_cells(cds, root_pr_nodes = root_node)
+
+# ==============================================================================
+# 11. 绘制最终轨迹图 (Pseudotime Plot)
+# ==============================================================================
+
+# 绘图：颜色代表“拟时序”，越紫越早(DMSO)，越黄越晚(耐药)
+p_traj_time <- plot_cells(cds,
+                          color_cells_by = "pseudotime",
+                          label_cell_groups = FALSE,
+                          label_leaves = FALSE,
+                          label_branch_points = FALSE,
+                          graph_label_size = 1.5,
+                          cell_size = 1) +
+               ggtitle("PC9 Resistance Evolution (Pseudotime)")
+
+print(p_traj_time)
+ggsave("Monocle3_Pseudotime.pdf", plot = p_traj_time, width = 8, height = 6)
+
+# ==============================================================================
+# 12. 关键基因动态趋势图 (Jitter Plot / Pseudotime line)
+# ==============================================================================
+
+# 请将下方的基因替换为你感兴趣的耐药相关基因 (例如 GSTM3, HELLS 等)
+# 这里先放几个常见的肺癌/上皮相关基因作为示例
+my_genes <- c("GPX3", "MMP14", "QKI", "AAK1", "RNF207", "EGFR") 
+
+# 检查基因是否存在
+valid_genes <- my_genes[my_genes %in% rowData(cds)$gene_short_name]
+
+if(length(valid_genes) > 0) {
+  # 提取子集
+  cds_subset <- cds[rowData(cds)$gene_short_name %in% valid_genes, ]
+  
+  # 绘制趋势图
+  p_genes <- plot_genes_in_pseudotime(cds_subset,
+                           color_cells_by = "group", 
+                           min_expr = 0.5, 
+                           cell_size = 1) +
+             scale_color_manual(values = c("DMSO" = "#1f77b4", "Osi" = "#d62728")) +
+             ggtitle("Expression changes over Pseudotime")
+  
+  print(p_genes)
+  ggsave("Monocle3_Gene_Trends.pdf", plot = p_genes, width = 8, height = 6)
+  
+} else {
+  message("⚠️ 未找到指定的基因，请检查 genes.tsv 中的基因名格式 (如全大写)。")
+}
+
+# ==============================================================================
+# 13. 保存 Monocle 对象
+# ==============================================================================
+saveRDS(cds, "PC9_Monocle3_CDS.rds")
+message("🎉 Monocle3 拟时序分析全部完成！")

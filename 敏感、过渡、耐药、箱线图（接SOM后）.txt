@@ -1,0 +1,168 @@
+# ==============================================================================
+# 0. 加载必要的包
+# ==============================================================================
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+library(scales) # 用于 rescale
+
+# ==============================================================================
+# 1. 准备数据：获取 CytoTRACE 分数 (SD) 和 Module 5 分数 (SO)
+# ==============================================================================
+
+# ⚠️ 前置条件：假设您已经运行了上传的 "CytoTRACE2" 代码
+# 并且 pc9 对象中已经有了 pc9$cytotrace_score 这一列
+if (!"cytotrace_score" %in% colnames(pc9@meta.data)) {
+  stop("❌ 错误：在 pc9 中找不到 'cytotrace_score' 列。请先运行您上传的 CytoTRACE 2 分析代码！")
+}
+
+# --- 定义归一化函数 (Min-Max Scaling 0-1) ---
+# 这一步非常重要，保证 SD 和 SO 都在 0-1 之间，公式 (SO+1)/(SD+1) 才有意义
+min_max_norm <- function(x) {
+  return((x - min(x, na.rm=TRUE)) / (max(x, na.rm=TRUE) - min(x, na.rm=TRUE)))
+}
+
+# --- A. 计算 SD (DMSO-like Score) ---
+# 逻辑：CytoTRACE 分数越高 = 越像起点(DMSO)
+pc9$Score_DMSO <- min_max_norm(pc9$cytotrace_score)
+
+# --- B. 计算 SO (Osi-like Score) ---
+# 逻辑：使用 Module 5 (耐药基因集)
+if(!exists("module5_genes")) {
+  message("⚠️ 未找到 module5_genes，使用示例基因...")
+  Osi_genes <- c("GSTM3", "EGFR", "VIM", "FN1", "AXL") 
+} else {
+  Osi_genes <- module5_genes 
+}
+
+# 计算 Module 5 得分
+pc9 <- AddModuleScore(pc9, features = list(Osi_genes), name = "Raw_Osi_Score")
+# 归一化 SO
+pc9$Score_Osi <- min_max_norm(pc9$Raw_Osi_Score1)
+
+# ==============================================================================
+# 2. 计算比值 RO/D 并重新分类
+# ==============================================================================
+# 公式: R = (SO + 1) / (SD + 1)
+pc9$Ratio_OD <- (pc9$Score_Osi + 1) / (pc9$Score_DMSO + 1)
+
+# --- 定义分类 (Resistant / Transition / Sensitive) ---
+# 阈值微调：
+# 因为 CytoTRACE 比较灵敏，Ratio 的分布可能会变动。
+# 建议先看下 hist(pc9$Ratio_OD)
+# 这里保持 1 为中心，设置一个小窗口
+lower_cut <- 0.95
+upper_cut <- 1.05
+
+pc9$Cell_Class <- case_when(
+  pc9$Ratio_OD > upper_cut ~ "S-III (Resistant)", # 耐药 (红)
+  pc9$Ratio_OD < lower_cut ~ "S-I (Sensitive)",   # 敏感 (蓝)
+  TRUE ~ "S-II (Transition)"                      # 过渡 (白)
+)
+
+# 设置因子顺序
+pc9$Cell_Class <- factor(pc9$Cell_Class, 
+                         levels = c("S-III (Resistant)", "S-II (Transition)", "S-I (Sensitive)"))
+
+# ==============================================================================
+# 3. 准备绘图数据
+# ==============================================================================
+# 手动提取 UMAP 坐标 (防止报错)
+umap_coords <- as.data.frame(Embeddings(pc9, reduction = "umap"))
+colnames(umap_coords) <- c("UMAP_1", "UMAP_2")
+
+# 提取 Metadata
+meta_cols <- c("Score_Osi", "Score_DMSO", "Ratio_OD", "Cell_Class")
+
+# 检查是否有 Dominant_Module (用于箱线图)
+if("Dominant_Module" %in% colnames(pc9@meta.data)){
+  meta_cols <- c(meta_cols, "Dominant_Module")
+} else {
+  # 如果没有，尝试临时生成 (需要 SOM 文件)
+  if(file.exists("SOM_All_Modules_Genes.csv")){
+    som_genes_df <- read.csv("SOM_All_Modules_Genes.csv")
+    som_modules_list <- split(som_genes_df$Gene, som_genes_df$Module)
+    pc9 <- AddModuleScore(pc9, features = som_modules_list, name = "SOM_M")
+    som_cols <- paste0("SOM_M", 1:9)
+    scores_mat <- pc9@meta.data[, som_cols]
+    pc9$Dominant_Module <- apply(scores_mat, 1, function(x) paste0("Module ", which.max(x)))
+    pc9$Dominant_Module <- factor(pc9$Dominant_Module, levels = paste0("Module ", 1:9))
+    meta_cols <- c(meta_cols, "Dominant_Module")
+  } else {
+    pc9$Dominant_Module <- "Undefined"
+    meta_cols <- c(meta_cols, "Dominant_Module")
+  }
+}
+
+plot_data <- cbind(umap_coords, pc9@meta.data[, meta_cols])
+
+# ==============================================================================
+# 4. 生成并保存图片 (分开保存，确保不重叠)
+# ==============================================================================
+
+# --- 图 1: SO (Osi-like / Resistance Score) ---
+# 颜色：白色 -> 砖红
+p1 <- ggplot(plot_data, aes(x=UMAP_1, y=UMAP_2, color=Score_Osi)) +
+  geom_point(size=0.5) +
+  scale_color_gradient(low = "#FAFAFA", high = "#B22222") + 
+  theme_void() + 
+  labs(title = "Osi-like Score (Module 5)", subtitle = "Specific Resistance Features") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face="bold", size=14, vjust=2),
+    plot.subtitle = element_text(hjust = 0.5, size=10, vjust=2),
+    plot.margin = margin(20, 10, 10, 10),
+    legend.position = "right"
+  )
+ggsave("New_Fig1_SO_Score.pdf", p1, width=6, height=5)
+print("✅ 图1 (SO) 已生成")
+
+# --- 图 2: SD (DMSO-like / Stemness Score) ---
+# 颜色：白色 -> 海军蓝
+# ⚠️ 这里 SD 现在就是 CytoTRACE Score
+p2 <- ggplot(plot_data, aes(x=UMAP_1, y=UMAP_2, color=Score_DMSO)) +
+  geom_point(size=0.5) +
+  scale_color_gradient(low = "#FAFAFA", high = "#000080") + 
+  theme_void() + 
+  labs(title = "DMSO-like Score (CytoTRACE)", subtitle = "Differentiation Potential") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face="bold", size=14, vjust=2),
+    plot.subtitle = element_text(hjust = 0.5, size=10, vjust=2),
+    plot.margin = margin(20, 10, 10, 10),
+    legend.position = "right"
+  )
+ggsave("New_Fig2_SD_Score.pdf", p2, width=6, height=5)
+print("✅ 图2 (SD) 已生成")
+
+# --- 图 3: Ratio Fusion Map ---
+# 颜色：蓝 (S-I) -> 白 (S-II) -> 红 (S-III)
+p3 <- ggplot(plot_data, aes(x=UMAP_1, y=UMAP_2, color=Ratio_OD)) +
+  geom_point(size=0.5) +
+  scale_color_gradient2(low = "#000080", mid = "white", high = "#B22222", midpoint = 1.0) +
+  theme_void() + 
+  labs(title = "Resistance Ratio (Ro/d)", 
+       subtitle = "Blue:Sensitive | White:Transition | Red:Resistant") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face="bold", size=14, vjust=2),
+    plot.subtitle = element_text(hjust = 0.5, size=10, vjust=2),
+    plot.margin = margin(20, 10, 10, 10),
+    legend.position = "right"
+  )
+ggsave("New_Fig3_Ratio_Map.pdf", p3, width=6, height=5)
+print("✅ 图3 (Ratio) 已生成")
+
+# --- 图 4: Boxplot by Module ---
+p4 <- ggplot(plot_data, aes(x = Dominant_Module, y = Ratio_OD, fill = Dominant_Module)) +
+  geom_boxplot(outlier.size = 0.1, alpha = 0.8, color="black") +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey30") + 
+  theme_classic() +
+  scale_fill_brewer(palette = "Set3") + 
+  labs(title = "Resistance Ratio by SOM Module", x = "", y = "Ro/d Value") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face="bold", size=14, vjust=2),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 10, color="black"),
+    plot.margin = margin(20, 10, 10, 10),
+    legend.position = "none"
+  )
+ggsave("New_Fig4_Boxplot.pdf", p4, width=8, height=6)
+print("✅ 图4 (Boxplot) 已生成")

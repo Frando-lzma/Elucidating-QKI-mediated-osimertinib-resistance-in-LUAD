@@ -1,0 +1,115 @@
+# ==============================================================================
+# PC9 单细胞分析：标准流程 (无细胞周期回归，已跳过 DoubletFinder)
+# ==============================================================================
+
+library(Seurat)
+library(harmony)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(clustree)
+library(DoubletFinder)
+
+# ==============================================================================
+# 1. 数据读取 (修正版)
+# ==============================================================================
+load_data_fixed <- function(dir_path, project_name) {
+  counts <- ReadMtx(
+    mtx = file.path(dir_path, "matrix.mtx"),
+    cells = file.path(dir_path, "barcodes.tsv"),
+    features = file.path(dir_path, "genes.tsv"),
+    feature.column = 1
+  )
+  obj <- CreateSeuratObject(counts = counts, project = project_name, min.cells = 3)
+  obj$group <- project_name
+  return(obj)
+}
+
+# 读取并合并
+dmso <- load_data_fixed("DMSO_data", "DMSO")
+osi <- load_data_fixed("Osi_data", "Osi")
+pc9 <- merge(dmso, y = osi, add.cell.ids = c("DMSO", "Osi"))
+
+# ==============================================================================
+# 2. 质控 (QC) - 保持优化参数
+# ==============================================================================
+pc9[["percent.mt"]] <- PercentageFeatureSet(pc9, pattern = "^MT-")
+
+# 参数：min_nFeature=200 (保住耐药细胞), max_percent_mt=20 (宽容癌细胞)
+pc9 <- subset(pc9, subset = nFeature_RNA > 200 & 
+                            nFeature_RNA < 7500 & 
+                            percent.mt < 20)
+# ==============================================================================
+# 跳过 DoubletFinder，直接进行 Harmony 整合与分析
+# ==============================================================================
+
+print("跳过 DoubletFinder，继续后续分析...")
+
+# 1. 准备数据 (确保之前做过 Normalize 和 FindVariableFeatures)
+# 如果不确定，可以重新运行一遍，很安全
+pc9 <- NormalizeData(pc9)
+pc9 <- FindVariableFeatures(pc9, selection.method = "vst", nfeatures = 2000)
+
+# 2. 预处理 (PCA)
+# 只需要回归线粒体，不需要回归细胞周期 (根据之前的结论)
+pc9 <- ScaleData(pc9, vars.to.regress = c("percent.mt"))
+pc9 <- RunPCA(pc9, features = VariableFeatures(object = pc9))
+
+# 3. 运行 Harmony 去除批次效应
+# group.by.vars = "group" (对应 DMSO 和 Osi)
+print("正在运行 Harmony...")
+pc9 <- RunHarmony(pc9, group.by.vars = "group")
+
+# 4. 降维与聚类
+# 使用 Harmony 的结果 (reduction = "harmony")
+print("正在进行 UMAP 和聚类...")
+pc9 <- RunUMAP(pc9, reduction = "harmony", dims = 1:20)
+pc9 <- FindNeighbors(pc9, reduction = "harmony", dims = 1:20)
+
+# 聚类算法: 尝试 Leiden (4)，如果报错会自动提示您换回 Louvain (1)
+# 这里为了稳妥，我写了自动检测逻辑
+tryCatch({
+  pc9 <- FindClusters(pc9, resolution = 0.5, algorithm = 4) # Leiden
+  print("Leiden 聚类成功")
+}, error = function(e) {
+  print("Leiden 算法不可用 (可能缺 Python 包)，切换回默认 Louvain 算法...")
+  pc9 <<- FindClusters(pc9, resolution = 0.5, algorithm = 1) # Louvain
+})
+
+# ==============================================================================
+# 5. 结果可视化与保存
+# ==============================================================================
+
+# 图1: UMAP 分组对比 (Split View)
+p1 <- DimPlot(pc9, reduction = "umap", split.by = "group", label = TRUE) + 
+      ggtitle("PC9 DMSO vs Osi (Final UMAP)")
+
+# 图2: 细胞周期分布 (查看生物学状态)
+# 即使没做回归，看一眼也是好的
+p2 <- DimPlot(pc9, reduction = "umap", group.by = "Phase") + 
+      ggtitle("Cell Cycle Distribution")
+
+# 图3: 细胞比例柱状图 (重点结论)
+cell_stats <- pc9@meta.data %>%
+  group_by(group, seurat_clusters) %>%
+  summarise(n = n()) %>%
+  mutate(freq = n / sum(n))
+
+p3 <- ggplot(cell_stats, aes(x = group, y = freq, fill = seurat_clusters)) +
+  geom_bar(stat = "identity", position = "fill") +
+  labs(title = "Cluster Proportion", y = "Percentage") +
+  theme_minimal() +
+  scale_y_continuous(labels = scales::percent)
+
+# 显示图表
+print(p1)
+print(p2)
+print(p3)
+
+# 保存结果
+ggsave("PC9_Final_Analysis.pdf", plot = p1 / p2, width = 12, height = 10)
+ggsave("PC9_Proportions.pdf", plot = p3, width = 6, height = 5)
+
+# 保存数据对象 (防止以后重跑)
+saveRDS(pc9, "PC9_Analyzed.rds")
+print("分析全部完成！结果已保存。")

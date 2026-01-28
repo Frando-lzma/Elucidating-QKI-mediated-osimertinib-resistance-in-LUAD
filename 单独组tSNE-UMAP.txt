@@ -1,0 +1,90 @@
+# 安装并加载必要的包 (如果尚未安装)
+# install.packages("Seurat")
+# install.packages("Matrix")
+# install.packages("dplyr")
+# install.packages("ggplot2")
+
+library(Seurat)
+library(Matrix)
+library(dplyr)
+library(ggplot2)
+
+# ==============================================================================
+# 1. 数据读取与预处理
+# ==============================================================================
+
+# 读取矩阵数据
+# 注意：确保 matrix.mtx, genes.tsv, barcodes.tsv 在当前工作目录下
+counts_matrix <- readMM("matrix.mtx")
+genes <- read.delim("genes.tsv", header = FALSE, stringsAsFactors = FALSE)
+barcodes <- read.delim("barcodes.tsv", header = FALSE, stringsAsFactors = FALSE)
+
+# 为矩阵赋予行名(基因)和列名(细胞)
+# make.unique 用于处理可能重复的基因名
+rownames(counts_matrix) <- make.unique(genes$V1)
+colnames(counts_matrix) <- barcodes$V1
+
+# 创建 Seurat 对象
+pc9_obj <- CreateSeuratObject(counts = counts_matrix, project = "PC9_DMSO", min.cells = 3, min.features = 200)
+
+# 计算线粒体基因比例 (用于质控)
+# 假设是人类数据，线粒体基因通常以 "MT-" 开头
+pc9_obj[["percent.mt"]] <- PercentageFeatureSet(pc9_obj, pattern = "^MT-")
+
+# 质控过滤 (QC)
+# nFeature_RNA > 200: 过滤掉检测到基因太少的低质量细胞
+# percent.mt < 20: 过滤掉线粒体比例过高的死细胞 (阈值可根据实际情况调整)
+pc9_obj <- subset(pc9_obj, subset = nFeature_RNA > 200 & percent.mt < 20)
+
+# ==============================================================================
+# 2. 标准化与降维分析
+# ==============================================================================
+
+# 标准化数据
+pc9_obj <- NormalizeData(pc9_obj, normalization.method = "LogNormalize", scale.factor = 10000)
+
+# 寻找高变基因 (Top 2000)
+pc9_obj <- FindVariableFeatures(pc9_obj, selection.method = "vst", nfeatures = 2000)
+
+# 归一化/缩放数据 (Scaling)
+all.genes <- rownames(pc9_obj)
+pc9_obj <- ScaleData(pc9_obj, features = all.genes)
+
+# 主成分分析 (PCA)
+pc9_obj <- RunPCA(pc9_obj, features = VariableFeatures(object = pc9_obj))
+
+# ==============================================================================
+# 3. 细胞聚类 (Annotation) 与 UMAP
+# ==============================================================================
+
+# 寻找邻居 (基于前15个PC，可视ElbowPlot调整)
+pc9_obj <- FindNeighbors(pc9_obj, dims = 1:15)
+
+# 聚类 (Resolution 决定了分群的细致程度，0.5是常用值)
+pc9_obj <- FindClusters(pc9_obj, resolution = 0.5)
+
+# 运行 UMAP
+pc9_obj <- RunUMAP(pc9_obj, dims = 1:15)
+
+# ==============================================================================
+# 4. 绘图 (UMAP + 标注)
+# ==============================================================================
+
+# 绘制 UMAP 图并标注聚类编号
+# Label = TRUE 会在图上直接标出 Cluster ID
+p1 <- DimPlot(pc9_obj, reduction = "umap", label = TRUE, label.size = 5, pt.size = 0.5) +
+  ggtitle("PC9-DMSO Group - UMAP Clustering") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+print(p1)
+
+# 保存图片
+ggsave("PC9_DMSO_UMAP.pdf", plot = p1, width = 8, height = 6)
+
+# ==============================================================================
+# 5. (可选) 寻找差异基因以进行生物学注释
+# ==============================================================================
+# 如果您需要知道每个群具体是什么生物学状态，可以运行以下代码找Marker基因
+# markers <- FindAllMarkers(pc9_obj, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+# top10 <- markers %>% group_by(cluster) %>% top_n(n = 10, wt = avg_log2FC)
+# print(top10)

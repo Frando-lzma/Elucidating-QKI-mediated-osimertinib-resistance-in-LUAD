@@ -1,0 +1,204 @@
+# ==============================================================================
+# 0. 环境配置与安装 (如已安装可跳过)
+# ==============================================================================
+# SCENIC 依赖较多，安装可能较为繁琐
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+# 安装依赖
+BiocManager::install(c("AUCell", "RcisTarget"))
+BiocManager::install(c("GENIE3")) # 耗时步骤的核心包
+BiocManager::install(c("Zoo", "mixtools", "rbokeh"))
+BiocManager::install(c("DT", "NMF", "ComplexHeatmap", "data.table"))
+
+# 安装 SCENIC
+if (!requireNamespace("SCENIC", quietly = TRUE)) devtools::install_github("aertslab/SCENIC") 
+
+library(SCENIC)
+library(AUCell)
+library(RcisTarget)
+library(GENIE3)
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(ggrepel)
+
+# ==============================================================================
+# 1. 准备数据 (从 Seurat 对象 pc9 提取)
+# ==============================================================================
+# 假设 pc9 是您的 Seurat 对象
+exprMat <- GetAssayData(pc9, assay = "RNA", layer = "counts") # 使用 Count 矩阵
+exprMat <- as.matrix(exprMat)
+
+# 过滤低表达基因 (加速 GENIE3)
+# 仅保留在至少 1% 的细胞中表达，且总 Count > 3 * 1% 细胞数的基因
+genesKept <- geneFiltering(exprMat, scenicOptions=NULL, 
+                           minCountsPerGene=3*.01*ncol(exprMat), 
+                           minSamples=ncol(exprMat)*.01)
+exprMat_filtered <- exprMat[genesKept, ]
+
+# ==============================================================================
+# 2. 初始化 SCENIC 设置 (指定数据库路径)
+# ==============================================================================
+# ⚠️ 请修改为您存放 .feather 文件的实际路径
+dbDir <- "cisTarget_databases" 
+myDatasetTitle <- "PC9_Resistance_SCENIC"
+scenicOptions <- initializeScenic(org="hgnc", dbDir=dbDir, datasetTitle=myDatasetTitle, nCores=4) 
+
+# 保存设置
+saveRDS(scenicOptions, file="int/scenicOptions.Rds") 
+
+# ==============================================================================
+# 3. 运行 SCENIC 核心流程 (耗时步骤!)
+# ==============================================================================
+# 注意：GENIE3 非常慢。如果细胞数 > 1000，建议在服务器运行或过夜运行。
+
+# Step 1: 推断共表达网络 (GENIE3)
+runGenie3(exprMat_filtered, scenicOptions)
+
+# Step 2: 建立 Regulons (RcisTarget - 基于 Motif 过滤)
+# 这步会读取下载的 .feather 数据库，寻找直接靶基因
+runSCENIC_1_coexNetwork2modules(scenicOptions)
+runSCENIC_2_createRegulons(scenicOptions)
+
+# Step 3: 评分 (AUCell - 计算每个细胞的 TF 活性)
+exprMat_log <- log2(exprMat_filtered+1) # AUCell 需要 Log 矩阵
+runSCENIC_3_scoreCells(scenicOptions, exprMat_log)
+
+# --- 读取结果 ---
+# 这一步将计算好的 Regulon AUC 矩阵提取出来
+aucell_regulonAUC <- loadInt(scenicOptions, "aucell_regulonAUC")
+
+# ==============================================================================
+# 4. 寻找特定基因 (QKI, GPX3...) 的上游 TF
+# ==============================================================================
+target_genes_of_interest <- c("QKI", "GPX3", "MMP14", "AAK1", "RNF207")
+
+# 读取 Regulons (TF -> Targets 的映射关系)
+regulons <- loadInt(scenicOptions, "regulons")
+
+# 定义一个函数：查找谁调控了 Target
+find_upstream_TFs <- function(target_gene, regulon_list) {
+  tfs <- c()
+  for (tf_name in names(regulon_list)) {
+    if (target_gene %in% regulon_list[[tf_name]]) {
+      tfs <- c(tfs, tf_name)
+    }
+  }
+  return(tfs)
+}
+
+# 搜索并整理结果
+upstream_map <- list()
+for (gene in target_genes_of_interest) {
+  upstream_map[[gene]] <- find_upstream_TFs(gene, regulons)
+}
+
+# 打印结果查看
+print("Potential Upstream TFs found:")
+print(upstream_map)
+
+# 将所有相关的 upstream TFs 提取出来用于后续相关性分析
+candidate_TFs_raw <- unique(unlist(upstream_map))
+# 清理 TF 名字 (去掉后缀，如 "NFKB1(+)" -> "NFKB1")
+candidate_TFs <- gsub("\\(\\+\\)", "", candidate_TFs_raw)
+
+# ==============================================================================
+# 5. 计算 TF 活性与拟时序的相关性 (核心分析)
+# ==============================================================================
+# ⚠️ 衔接 Monocle3: 假设 cds 对象已计算好 pseudotime (参考您之前的代码)
+
+# 5.1 提取数据
+# 提取 TF 活性矩阵 (行=TF, 列=Cell)
+auc_matrix <- getAUC(aucell_regulonAUC) 
+# 转置为 (行=Cell, 列=TF)
+auc_df <- as.data.frame(t(auc_matrix))
+# 清理列名后缀
+colnames(auc_df) <- gsub("\\(\\+\\)", "", colnames(auc_df))
+
+# 提取拟时序
+# 确保 cds 的细胞和 SCENIC 的细胞一致
+common_cells <- intersect(rownames(auc_df), colnames(cds))
+auc_df <- auc_df[common_cells, ]
+pseudotime_vec <- pseudotime(cds)[common_cells]
+
+# 合并数据
+plot_data <- auc_df
+plot_data$Pseudotime <- pseudotime_vec
+plot_data$Group <- cds@colData[common_cells, "group"] # Osi vs DMSO
+
+# 5.2 计算相关性 (Pearson)
+# 只计算我们需要关注的 candidate_TFs (调控了 QKI/GPX3 等的 TF)
+# 也可以计算所有 TF，然后筛选 top
+cor_results <- data.frame(TF = character(), Cor = numeric(), Pval = numeric(), stringsAsFactors=FALSE)
+
+# 如果 candidate_TFs 为空 (没找到上游)，则计算所有 TF
+check_list <- if(length(candidate_TFs) > 0) candidate_TFs else colnames(auc_df)
+# 确保 check_list 在矩阵中存在
+check_list <- intersect(check_list, colnames(auc_df))
+
+for (tf in check_list) {
+  # 去除 Inf 或 NA
+  valid_idx <- is.finite(plot_data$Pseudotime) & is.finite(plot_data[[tf]])
+  if(sum(valid_idx) > 10) {
+    test <- cor.test(plot_data[[tf]][valid_idx], plot_data$Pseudotime[valid_idx])
+    cor_results[nrow(cor_results) + 1, ] <- list(tf, test$estimate, test$p.value)
+  }
+}
+
+# 筛选高相关性 TF (R > 0.5 或 R < -0.5)
+top_cor_TFs <- cor_results %>% 
+  filter(abs(Cor) > 0.5 & Pval < 0.05) %>%
+  arrange(desc(abs(Cor)))
+
+print("与拟时序高度相关的潜在上游 TF:")
+print(top_cor_TFs)
+
+# ==============================================================================
+# 6. 可视化：散点图 + 拟合线
+# ==============================================================================
+
+# 选择相关性最高的前 4 个 TF，或者特定的 TF 进行作图
+# 假设我们要画相关性最高的那个，以及 NFKB1 (如果存在)
+plot_genes <- head(top_cor_TFs$TF, 4) 
+
+# 循环作图
+plot_list <- list()
+for (tf in plot_genes) {
+  
+  # 标注 R 值
+  r_val <- round(cor_results$Cor[cor_results$TF == tf], 2)
+  
+  p <- ggplot(plot_data, aes_string(x = tf, y = "Pseudotime", color = "Group")) +
+    geom_point(alpha = 0.6, size = 1) +
+    # 添加线性拟合线 (黑色)
+    geom_smooth(method = "lm", color = "black", se = TRUE) +
+    scale_color_manual(values = c("DMSO" = "#1f77b4", "Osi" = "#d62728")) +
+    labs(title = paste0(tf, " Activity vs Pseudotime"),
+         subtitle = paste0("Pearson R = ", r_val),
+         x = paste0(tf, " Regulon Activity (AUC)"),
+         y = "Pseudotime (DMSO -> Resistant)") +
+    theme_classic() +
+    theme(plot.title = element_text(face="bold"))
+  
+  plot_list[[tf]] <- p
+}
+
+# 拼图输出
+library(patchwork)
+if(length(plot_list) > 0) {
+  final_plot <- wrap_plots(plot_list, ncol = 2)
+  print(final_plot)
+  ggsave("SCENIC_TF_Pseudotime_Correlation.pdf", plot = final_plot, width = 10, height = 8)
+} else {
+  message("没有找到相关性 > 0.5 的 TF。")
+}
+
+# ==============================================================================
+# 7. (可选) 展示特定 TF 的靶基因网络
+# ==============================================================================
+# 比如如果 NFKB1 调控了 QKI，我们想确认一下
+# check_tf <- "NFKB1"
+# if (check_tf %in% names(regulons)) {
+#   targets <- regulons[[check_tf]]
+#   overlap <- intersect(targets, target_genes_of_interest)
+#   message(paste(check_tf, "targets these genes of interest:", paste(overlap, collapse=", ")))
+# }

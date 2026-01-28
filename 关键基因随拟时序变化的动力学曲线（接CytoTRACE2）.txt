@@ -1,0 +1,83 @@
+# ==============================================================================
+# 拟时序核心基因动力学曲线 (Kinetic Curves)
+# ==============================================================================
+library(ggplot2)
+library(tidyr)
+library(dplyr)
+library(scales)
+
+# 1. 定义您关注的核心基因列表
+my_genes <- c("GPX3", "MMP14", "QKI", "AAK1", "RNF207", "EGFR")
+
+# 2. 检查这些基因是否在数据中
+# 注意：确保基因名拼写与您矩阵中的一致 (通常是全大写)
+valid_genes <- my_genes[my_genes %in% rownames(pc9)]
+if(length(valid_genes) < length(my_genes)){
+  message("⚠️以此基因未找到: ", paste(setdiff(my_genes, valid_genes), collapse=", "))
+}
+
+# 3. 提取数据 (拟时序 + 基因表达量)
+# FetchData 是 Seurat 提取数据的神器
+plot_data <- FetchData(pc9, vars = c("slingshot_pseudotime", valid_genes))
+
+# 4. 数据变形与标准化 (关键步骤！)
+# 为了比较"趋势"，我们需要把所有基因归一化到 0-1 范围
+plot_data_long <- plot_data %>%
+  tidyr::pivot_longer(cols = all_of(valid_genes), 
+                      names_to = "Gene", 
+                      values_to = "Expression") %>%
+  group_by(Gene) %>%
+  # 0-1 标准化公式: (x - min) / (max - min)
+  mutate(Scaled_Expr = (Expression - min(Expression)) / (max(Expression) - min(Expression))) %>%
+  ungroup()
+
+# ==============================================================================
+# 5. 绘制动力学曲线 (Loess Smooth)
+# ==============================================================================
+
+p_kinetics <- ggplot(plot_data_long, aes(x = slingshot_pseudotime, y = Scaled_Expr, color = Gene)) +
+  
+  # A. 散点背景 (可选): 稍微画一点点透明的点，展示真实数据的分布
+  # 如果觉得太乱，可以把 alpha 设为 0 或者注释掉这一行
+  # geom_point(alpha = 0.1, size = 0.5) +
+  
+  # B. Loess 平滑曲线 (核心)
+  # method = "loess": 局部回归平滑
+  # span = 0.75: 平滑度，越大越平滑 (0.1-1.0之间调整)
+  # se = TRUE: 显示阴影置信区间
+  geom_smooth(method = "loess", span = 0.75, se = TRUE, size = 1.5, alpha = 0.2) +
+  
+  # C. 美化图表
+  scale_color_brewer(palette = "Set1") + # 使用鲜明的配色
+  labs(title = "Gene Expression Kinetics along Pseudotime",
+       subtitle = "Scaled Expression (0-1): Identifying Early vs. Late Responders",
+       x = "Pseudotime (Evolution ->)",
+       y = "Relative Expression (Scaled 0-1)") +
+  
+  theme_minimal() +
+  theme(
+    panel.grid = element_blank(),      # 去网格
+    axis.line = element_line(size=0.5), # 加坐标轴线
+    legend.position = "right",         # 图例放右边
+    legend.title = element_text(face="bold"),
+    plot.title = element_text(face="bold", hjust=0.5),
+    plot.subtitle = element_text(hjust=0.5, color="grey50")
+  )
+
+# 输出图片
+print(p_kinetics)
+ggsave("Gene_Kinetics_Loess.pdf", plot = p_kinetics, width = 8, height = 5)
+
+# ==============================================================================
+# 6. (进阶) 分面展示 - 避免线条打架
+# ==============================================================================
+# 如果 6 条线挤在一起看不清，可以用这个分面图
+p_facet <- ggplot(plot_data_long, aes(x = slingshot_pseudotime, y = Scaled_Expr)) +
+  geom_smooth(method = "loess", span = 0.75, color = "#2c3e50", fill = "#bdc3c7") +
+  facet_wrap(~Gene, scales = "free_y", ncol = 3) + # 分成 3 列
+  theme_minimal() +
+  labs(title = "Individual Gene Trends", x = "Pseudotime", y = "Scaled Expression") +
+  theme(panel.grid = element_blank(), strip.text = element_text(face="bold", size=12))
+
+print(p_facet)
+ggsave("Gene_Kinetics_Facet.pdf", plot = p_facet, width = 9, height = 6)

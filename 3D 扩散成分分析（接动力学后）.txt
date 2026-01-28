@@ -1,0 +1,108 @@
+# ==============================================================================
+# 3D 扩散成分分析 (Diffusion Component Analysis) - 仿 Nature 风格
+# ==============================================================================
+
+# 1. 安装必要的包
+if (!requireNamespace("diffusionMap", quietly = TRUE)) install.packages("diffusionMap")
+if (!requireNamespace("scatterplot3d", quietly = TRUE)) install.packages("scatterplot3d")
+
+library(diffusionMap)
+library(scatterplot3d)
+library(Seurat)
+
+# ==============================================================================
+# 修正版：使用 diffusionMap 包的标准流程
+# ==============================================================================
+
+message(">>> 正在计算距离矩阵...")
+
+# 1. 准备数据
+pca_coords <- Embeddings(pc9, reduction = "pca")[, 1:20]
+
+# 2. 计算欧几里得距离矩阵 (这是 diffusionMap 必须的输入)
+# 【关键修改】diffuse() 需要 dist 对象，而不是原始坐标
+D <- dist(pca_coords)
+
+message(">>> 正在运行 diffuse 算法...")
+
+# 3. 运行 Diffusion Map
+# 【关键修改】去掉 n.neighbors 参数
+# neigen=10 表示计算前 10 个维度，足够画 3D 图用了
+dm_res <- diffuse(D, neigen = 10) 
+
+# 提取前三个维度 (DC1, DC2, DC3)
+# 注意：diffusionMap 的结果存在 $X 中
+dc_coords <- dm_res$X[, 1:3]
+colnames(dc_coords) <- c("DC1", "DC2", "DC3")
+
+#==============================================================================
+# 4. 绘图 (确保颜色：紫=早期 -> 黄=晚期)
+#==============================================================================
+
+# 准备绘图数据
+plot_data_3d <- data.frame(
+  DC1 = dc_coords[,1],
+  DC2 = dc_coords[,2],
+  DC3 = dc_coords[,3],
+  ColorVal = pc9$slingshot_pseudotime 
+)
+
+# 定义颜色 (紫 -> 黄)
+# 如果发现颜色反了(起点是黄)，请把下一行改成 rev(c(...))
+colors_input <- c("#440154FF", "#21908CFF", "#FDE725FF") 
+color_pal <- colorRampPalette(colors_input)(100)
+
+# 映射颜色
+colors_mapped <- color_pal[as.numeric(cut(plot_data_3d$ColorVal, breaks = 100))]
+
+# 保存 PDF
+pdf("PC9_3D_Diffusion_Fixed.pdf", width = 8, height = 7)
+
+s3d <- scatterplot3d(
+  x = plot_data_3d$DC1, 
+  y = plot_data_3d$DC2, 
+  z = plot_data_3d$DC3,
+  color = colors_mapped,
+  pch = 16,              
+  cex.symbols = 0.6,     
+  angle = 45,            # 建议多试几个角度：30, 45, 60, 120
+  scale.y = 0.7,        
+  main = "3D Diffusion Trajectory",
+  xlab = "DC 1",
+  ylab = "DC 2",
+  zlab = "DC 3",
+  grid = TRUE, 
+  box = FALSE            
+)
+
+# 添加图例
+legend("topright", legend = c("Start (DMSO)", "Transition", "End (Resistant)"),
+       fill = c(colors_input[1], colors_input[2], colors_input[3]), 
+       bty = "n", cex = 0.8)
+
+dev.off()
+message("✅ 3D 图已生成！保存在 PC9_3D_Diffusion_Fixed.pdf")
+
+
+#==============================================================================
+# 4. 交互式 3D 绘图 (网页版) - 用于自己探索最佳视角
+#==============================================================================
+
+p_interactive <- plot_ly(plot_data_3d, 
+        x = ~DC1, y = ~DC2, z = ~DC3, 
+        color = ~ColorVal, 
+        colors = viridis::plasma(100),
+        type = 'scatter3d', 
+        mode = 'markers',
+        marker = list(size = 3, opacity = 0.8)) %>%
+  layout(title = "Interactive 3D Diffusion Map (Drag to Rotate)",
+         scene = list(xaxis = list(title = 'DC 1'),
+                      yaxis = list(title = 'DC 2'),
+                      zaxis = list(title = 'DC 3')))
+
+# 如果在 RStudio 中，这一行会在 Viewer 窗口显示，你可以用鼠标随便拖拽旋转
+# print(p_interactive)
+
+# 保存为网页文件，发给老板看很酷
+htmlwidgets::saveWidget(p_interactive, "PC9_3D_Interactive.html")
+message("交互式网页已保存，请在浏览器中打开查看。")

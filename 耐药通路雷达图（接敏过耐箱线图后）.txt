@@ -1,0 +1,127 @@
+# ==============================================================================
+# 0. 加载必要的包
+# ==============================================================================
+library(Seurat)
+library(fmsb)
+library(dplyr)
+library(scales) # 用于归一化
+
+# ==============================================================================
+# 1. 定义通路基因集
+# ==============================================================================
+# ⚠️ 请务必检查这些基因是否在你的数据中存在 (大小写敏感)
+# 如果不确定，可以用 intersect(genes, rownames(pc9)) 检查
+pathway_list <- list(
+  "PI3K/AKT/mTOR"   = c("PIK3CA", "PIK3CB", "AKT1", "AKT2", "MTOR", "RPS6KB1"),
+  "RAS/RAF/MEK/ERK" = c("KRAS", "NRAS", "BRAF", "RAF1", "MAP2K1", "MAP2K2", "MAPK1", "MAPK3"),
+  "cGAS-STING"      = c("MB21D1", "TMEM173", "TBK1", "IRF3", "CCL5", "CXCL10"), # MB21D1 is cGAS, TMEM173 is STING
+  "JAK/STAT"        = c("JAK1", "JAK2", "STAT1", "STAT3", "STAT5A", "IL6ST")
+)
+
+# ==============================================================================
+# 2. 计算每个细胞的通路得分
+# ==============================================================================
+message(">>> 正在计算 4 个通路的活性评分...")
+pc9 <- AddModuleScore(pc9, features = pathway_list, name = "Pathway_Score_")
+
+# 重命名生成的列 (Seurat 默认是 Pathway_Score_1, Pathway_Score_2...)
+pathway_names <- names(pathway_list)
+score_cols <- paste0("Pathway_Score_", 1:length(pathway_names))
+
+# 将得分标准化到 0-1 之间 (为了雷达图更好看，且统一量纲)
+# 这一步对于雷达图至关重要
+min_max_norm <- function(x) {
+  (x - min(x)) / (max(x) - min(x))
+}
+
+for(i in 1:length(score_cols)) {
+  col_name <- score_cols[i]
+  new_name <- pathway_names[i]
+  # 归一化并存入 metadata
+  pc9[[new_name]] <- min_max_norm(pc9@meta.data[[col_name]])
+}
+
+# ==============================================================================
+# 3. 数据聚合 (按 细胞类型 S-I/II/III 和 分组 Osi/DMSO 汇总)
+# ==============================================================================
+# 提取数据用于绘图
+plot_data <- pc9@meta.data %>%
+  select(Cell_Class, group, all_of(pathway_names)) %>%
+  group_by(Cell_Class, group) %>%
+  summarise(across(all_of(pathway_names), mean, .names = "{.col}"), .groups = "drop")
+
+# ==============================================================================
+# 4. 定义雷达图绘制函数 (复刻参考图风格)
+# ==============================================================================
+create_radar_plot <- function(data_subset, title_text, max_val = 1, min_val = 0) {
+  
+  # 构造 fmsb 需要的数据格式: 
+  # 第1行: Max, 第2行: Min, 第3行: Osi数据, 第4行: DMSO数据
+  
+  # 提取 Osi 和 DMSO 的行
+  osi_row  <- data_subset %>% filter(group == "Osi") %>% select(all_of(pathway_names))
+  dmso_row <- data_subset %>% filter(group == "DMSO") %>% select(all_of(pathway_names))
+  
+  # 检查是否有缺失组 (防止报错)
+  if(nrow(osi_row) == 0) osi_row <- rep(0, 4)
+  if(nrow(dmso_row) == 0) dmso_row <- rep(0, 4)
+  
+  # 组合最终数据框
+  radar_df <- rbind(
+    rep(max_val, 4), # Max
+    rep(min_val, 4), # Min
+    osi_row,         # Line 1: Osi (Red)
+    dmso_row         # Line 2: DMSO (Blue)
+  )
+  colnames(radar_df) <- c("PI3K", "RAS", "cGAS", "JAK") # 简化标签名防止重叠
+  
+  # --- 颜色设置 ---
+  # Osi = Brick Red (参考 S-III), DMSO = Navy Blue (参考 S-I)
+  colors_border <- c("#B22222", "#000080")  # 深红, 深蓝
+  colors_fill   <- c(alpha("#B22222", 0.2), alpha("#000080", 0.2)) # 带透明度的填充
+  
+  # --- 绘图 ---
+  radarchart(radar_df, axistype = 1,
+             
+             # 多边形设置
+             pcol = colors_border, 
+             pfcol = colors_fill, 
+             plwd = 2.5, 
+             plty = 1,
+             
+             # 网格设置 (灰色虚线，圆形网格更像参考图)
+             cglcol = "grey80", 
+             cglty = 2, 
+             axislabcol = "grey50", 
+             caxislabels = seq(0, 1, 0.25), 
+             cglwd = 0.8,
+             
+             # 标签
+             vlcex = 0.8,
+             title = title_text
+  )
+}
+
+# ==============================================================================
+# 5. 循环绘制并保存 (S-I, S-II, S-III)
+# ==============================================================================
+# 设置布局: 1行3列
+pdf("Fig_Pathway_Radar_Plots.pdf", width = 12, height = 4)
+par(mfrow = c(1, 3), mar = c(2, 2, 4, 2)) # 设置画布边距
+
+# --- 1. S-I (Sensitive) ---
+# 这是一个主要由 DMSO 贡献的群体，我们看两组在这个状态下的差异
+data_s1 <- plot_data %>% filter(Cell_Class == "S-I (Sensitive)")
+create_radar_plot(data_s1, title_text = "S-I (Sensitive)")
+legend("topright", legend = c("Osi", "DMSO"), col = c("#B22222", "#000080"), lty=1, lwd=2, bty="n", cex=0.8)
+
+# --- 2. S-II (Transition) ---
+data_s2 <- plot_data %>% filter(Cell_Class == "S-II (Transition)")
+create_radar_plot(data_s2, title_text = "S-II (Transition)")
+
+# --- 3. S-III (Resistant) ---
+data_s3 <- plot_data %>% filter(Cell_Class == "S-III (Resistant)")
+create_radar_plot(data_s3, title_text = "S-III (Resistant)")
+
+dev.off()
+message("✅ 雷达图已保存为: Fig_Pathway_Radar_Plots.pdf")

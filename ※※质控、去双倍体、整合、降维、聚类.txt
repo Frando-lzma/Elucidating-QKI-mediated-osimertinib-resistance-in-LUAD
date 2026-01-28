@@ -1,0 +1,249 @@
+# ==============================================================================
+# 补全缺失的安装包
+# ==============================================================================
+
+# 1. 安装 Harmony (用于去除批次效应)
+# 如果 CRAN 下载慢，可以尝试切换镜像，或者直接运行：
+install.packages("harmony")
+
+# 2. 安装 Clustree (用于评估聚类树)
+install.packages("clustree")
+
+# 3. 安装 DoubletFinder (用于去除双倍体)
+# 注意：DoubletFinder 托管在 GitHub 上，需要使用 remotes 安装
+if (!requireNamespace("remotes", quietly = TRUE)) {
+    install.packages("remotes")
+}
+remotes::install_github("chris-mcginnis-ucsf/DoubletFinder")
+
+# ==============================================================================
+# 安装完成后，测试加载
+# ==============================================================================
+library(harmony)
+library(clustree)
+library(DoubletFinder)
+print("所有包加载成功！")
+# ==============================================================================
+# 0. 环境准备与包加载
+# ==============================================================================
+# 请确保安装了以下包：Seurat, harmony, DoubletFinder, clustree, dplyr, ggplot2
+library(Seurat)
+library(harmony)
+library(DoubletFinder)
+library(clustree)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+# ==============================================================================
+# 1. 数据读取与创建对象
+# ==============================================================================
+# 定义读取函数
+load_data <- function(dir_path, project_name) {
+  
+  # 关键修改：添加 feature.column = 1
+  # 告诉 Seurat 基因文件只有 1 列，不要去找第 2 列
+  counts <- ReadMtx(
+    mtx = file.path(dir_path, "matrix.mtx"),
+    cells = file.path(dir_path, "barcodes.tsv"),
+    features = file.path(dir_path, "genes.tsv"),
+    feature.column = 1 
+  )
+  
+  # 创建 Seurat 对象
+  obj <- CreateSeuratObject(counts = counts, project = project_name, min.cells = 3)
+  obj$group <- project_name
+  return(obj)
+}
+# 读取数据 (请修改为您实际的路径)
+# 假设您有两个文件夹：DMSO_data 和 Osi_data
+dmso <- load_data("DMSO_data", "DMSO")
+osi <- load_data("Osi_data", "Osi")
+
+# 合并对象 (此时尚未整合，仅物理合并)
+pc9 <- merge(dmso, y = osi, add.cell.ids = c("DMSO", "Osi"))
+
+#==============================================================================
+# 2. 质控 (QC) - 维度 1 & 2
+#==============================================================================
+# 2.1 计算线粒体比例
+pc9[["percent.mt"]] <- PercentageFeatureSet(pc9, pattern = "^MT-")
+
+# 2.2 绘制质控前的小提琴图 (用于决定阈值)
+VlnPlot(pc9, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3, pt.size = 0.1)
+
+# 2.3 执行过滤 (关键参数 ##)
+# 注意：PC9-Osi 数据中位基因数仅 ~450，建议 nFeature 下限设为 200，否则会丢失 75% 的细胞
+min_nFeature <- 200  ## 建议起始值: 200
+max_nFeature <- 6000 ## 建议起始值: 7500
+max_percent_mt <- 6 ## 建议起始值: 10
+
+pc9 <- subset(pc9, subset = nFeature_RNA > min_nFeature & 
+                            nFeature_RNA < max_nFeature & 
+                            percent.mt < max_percent_mt)
+
+# ==============================================================================
+# 3. 标准化与高变基因 (HVG) - 维度 3
+# ==============================================================================
+pc9 <- NormalizeData(pc9)
+
+# 寻找高变基因
+n_hvg <- 2000 ## 建议起始值: 2000 (若耐药基因丢失可增至3000)
+pc9 <- FindVariableFeatures(pc9, selection.method = "vst", nfeatures = n_hvg)
+
+# ==============================================================================
+# 4. 细胞周期评分 (Cell Cycle) - 维度 9
+# ==============================================================================
+# 加载内置周期基因
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+
+# 打分
+pc9 <- CellCycleScoring(pc9, s.features = s.genes, g2m.features = g2m.genes, set.ident = FALSE)
+
+# 可视化周期分布 (检查是否需要去除周期影响)，如果细胞周期效应强，G1/S/G2M 会明显分开
+pc9 <- ScaleData(pc9, features = rownames(pc9))
+pc9 <- RunPCA(pc9, features = c(s.genes, g2m.genes))
+DimPlot(pc9, reduction = "pca", group.by = "Phase") + ggtitle("Cell Cycle PCA Check")
+
+# ==============================================================================
+# 6. [对比组 B]：执行校正 (Apply Correction)如果需要请去除“#”
+# ==============================================================================
+# 关键步骤：在 ScaleData 中加入 vars.to.regress
+# 注意：这一步运行时间较长，因为要对所有基因做回归
+#print("正在执行细胞周期回归校正 (可能需要几分钟)...")
+
+# 策略：完全移除周期影响 (S和G2M分数都回归掉)
+#pc9 <- ScaleData(pc9, vars.to.regress = c("S.Score", "G2M.Score", "percent.mt"), 
+                 features = rownames(pc9))
+
+# 重新跑 PCA (基于校正后的数据)
+#pc9 <- RunPCA(pc9, features = VariableFeatures(pc9))
+
+# 绘制 PCA：校正后，G1/S/G2M 应该混合在一起
+#p_after <- DimPlot(pc9, reduction = "pca", group.by = "Phase") + 
+           ggtitle("After CC Regression")
+
+# 展示对比图
+#print(p_before + p_after)
+#ggsave("CellCycle_Correction_Comparison.pdf", plot = p_before + p_after, width = 12, height = 5)
+
+# ==============================================================================
+# 5. 去除双倍体 (DoubletFinder) - 维度 2 (进阶)
+# ==============================================================================
+# DoubletFinder 需要先跑一遍标准的 PCA 和聚类
+pc9 <- ScaleData(pc9)
+pc9 <- RunPCA(pc9)
+pc9 <- RunUMAP(pc9, dims = 1:15)
+pc9 <- FindNeighbors(pc9, dims = 1:15)
+pc9 <- FindClusters(pc9, resolution = 0.5)
+
+# 寻找最优 pK 值 (这一步较慢)
+sweep.res.list <- paramSweep(pc9, PCs = 1:15, sct = FALSE)
+sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE)
+bcmvn <- find.pK(sweep.stats)
+optimal.pK <- as.numeric(as.character(bcmvn$pK[which.max(bcmvn$BCmetric)]))
+
+# 估计双倍体比例 (通常每1000个细胞增加0.8%双倍体率，这里假设3000细胞约2.4%)
+nExp_poi <- round(0.024 * nrow(pc9@meta.data)) 
+pc9 <- doubletFinder(pc9, PCs = 1:15, pN = 0.25, pK = optimal.pK, nExp = nExp_poi, reuse.pANN = FALSE)
+
+# 剔除双倍体 (列名 DF.classifications... 会变，请检查 meta.data)
+# 自动获取列名
+df_col <- colnames(pc9@meta.data)[grep("DF.classifications", colnames(pc9@meta.data))]
+pc9 <- pc9[, pc9@meta.data[[df_col]] == "Singlet"]
+
+# ==============================================================================
+# 6. 数据整合 (Harmony) - 维度 5
+# ==============================================================================
+# 重新进行 Scale 和 PCA (在剔除双倍体后)
+# 维度 9 Check: 决定是否 RegressOut 细胞周期
+vars_to_regress <- c("percent.mt") ## 建议起始值: c("percent.mt")，若周期影响大则改为 c("percent.mt", "S.Score", "G2M.Score")
+
+pc9 <- ScaleData(pc9, vars.to.regress = vars_to_regress)
+pc9 <- RunPCA(pc9, features = VariableFeatures(object = pc9))
+
+# 运行 Harmony
+pc9 <- RunHarmony(pc9, group.by.vars = "group") # group 即 DMSO/Osi
+
+# ==============================================================================
+# 7. 降维与聚类 (Clustering) - 维度 4, 6, 7, 8
+# ==============================================================================
+use_dims <- 1:15    ## 维度: 1:15 (建议起始值)
+min_dist <- 0.1     ## 建议起始值: 0.1 (调小看清边界)
+cluster_res <- 0.5  ## 建议起始值: 0.4 - 0.8
+
+# UMAP (基于 harmony 降维结果)
+pc9 <- RunUMAP(pc9, reduction = "harmony", dims = use_dims, min.dist = min_dist)
+
+# 寻找邻居
+pc9 <- FindNeighbors(pc9, reduction = "harmony", dims = use_dims)
+
+# 聚类 (使用 Leiden 算法)
+# algorithm = 4 代表 Leiden (需要安装 python leidenalg 包，若报错可改回 1)
+pc9 <- FindClusters(pc9, resolution = cluster_res, algorithm = 4) ## 算法: 4 (Leiden)
+
+# ==============================================================================
+# 8. 结果可视化与评估
+# ==============================================================================
+# 8.1 最终 UMAP 图
+DimPlot(pc9, reduction = "umap", split.by = "group", label = TRUE) + ggtitle("Integrated UMAP (Harmony)")
+
+# 8.2 检查聚类分辨率稳定性 (Clustree) - 维度 7
+# 这一步会测试多个分辨率，展示聚类树
+pc9 <- FindClusters(pc9, resolution = seq(0.1, 1.0, 0.1), algorithm = 4)
+clustree(pc9, prefix = "RNA_snn_res.")
+
+# 8.3 检查维度 (DimHeatmap) - 维度 4
+DimHeatmap(pc9, dims = 1:15, cells = 500, balanced = TRUE)
+
+library(Seurat)
+library(ggplot2)
+
+# ==============================================================================
+# 1. 准备数据
+# ==============================================================================
+# 如果 pc9 对象不在内存中，请取消注释下面一行读取它
+# pc9 <- readRDS("PC9_Analyzed.rds")
+
+# 确保此时的 Idents 是聚类结果 (seurat_clusters)
+Idents(pc9) <- "seurat_clusters"
+
+# ==============================================================================
+# 2. 构建自定义颜色方案（单独标黄某一cluster）
+# ==============================================================================
+# 获取所有 Cluster 的编号 (例如 0, 1, 2, 3...)
+all_clusters <- levels(pc9)
+
+# 第一步：先将所有 Cluster 的颜色都设为灰色 ("gray80" 比纯 "gray" 更有质感)
+cluster_colors <- setNames(rep("gray85", length(all_clusters)), all_clusters)
+
+# 第二步：单独将 "Cluster 2" 设为亮黄色 (或金色 "gold" 以便在白底上更清晰)
+# 这里完全按照您的要求设为黄色
+if ("2" %in% names(cluster_colors)) {
+  cluster_colors["2"] <- "#FFD700" # 使用金色/深黄 (Gold) 视觉效果比纯黄 (#FFFF00) 更好
+  # 如果您坚持要标准纯黄，请改为: cluster_colors["2"] <- "yellow"
+} else {
+  warning("警告：数据中没有找到 Cluster 2，请检查您的聚类编号！")
+}
+
+# ==============================================================================
+# 3. 绘图
+# ==============================================================================
+# order = TRUE 会让高亮的点（Cluster 2）绘制在最上层，避免被灰色点遮挡
+p_highlight <- DimPlot(pc9, 
+                       reduction = "umap", 
+                       cols = cluster_colors,  # 使用我们刚才定义的颜色
+                       label = TRUE,           # 显示标签
+                       label.size = 5,
+                       repel = TRUE,
+                       order = TRUE) +         # 关键参数：把有颜色的点浮在最上面
+               ggtitle("Highlight Cluster 2") +
+               theme(legend.position = "right") # 如果不需要图例可改为 "none"
+
+print(p_highlight)
+
+# ==============================================================================
+# 4. 保存图片
+# ==============================================================================
+ggsave("PC9_Cluster2_Highlight.pdf", plot = p_highlight, width = 8, height = 6)

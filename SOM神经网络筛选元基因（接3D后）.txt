@@ -1,0 +1,182 @@
+library(Seurat)
+
+# 尝试加载之前保存的文件（可选，如果从这个文件开始的话）
+# (如果您之前保存的文件名不同，请修改这里的文件名)
+#if (file.exists("PC9_Final_Analyzed.rds")) {
+  message(">>> 正在从硬盘加载数据...")
+  pc9 <- readRDS("PC9_Final_Analyzed.rds")
+  message("✅ pc9 对象加载成功！")
+} else {
+  stop("❌ 找不到 'PC9_Final_Analyzed.rds' 文件。请确认您之前是否保存过，或者文件路径是否正确。")
+}
+
+
+library(Seurat)
+library(kohonen)
+library(ggplot2)
+library(dplyr)
+library(pheatmap)
+
+# --- A. 准备输入矩阵 ---
+# 建议使用高变基因 (2000) 以保证信号强度并减少计算量
+# 如果计算资源充足，也可以用全部基因
+message(">>> 正在提取高变基因数据...")
+#pc9 <- FindVariableFeatures(pc9, selection.method = "vst", nfeatures = 5000)#需要大于2000个就去掉#
+top_genes <- VariableFeatures(pc9)
+
+
+# 提取标准化后的表达矩阵 (LogNormalized data)
+# 矩阵方向：行=基因，列=细胞
+expr_mat <- GetAssayData(pc9, layer = "data")[top_genes, ]
+expr_mat <- as.matrix(expr_mat)
+
+# --- B. 数据标准化 (Scaling) ---
+# 这一步非常关键：我们需要比较的是"趋势"，而不是绝对表达量的高低
+# 对每一行(基因)进行 Z-score 标准化
+message(">>> 正在对基因进行标准化 (Z-score)...")
+# scale 函数默认对列操作，所以需要两次转置
+expr_scaled <- t(scale(t(expr_mat)))
+# 清理可能的 NA 值 (如某些基因方差为0)
+expr_scaled <- expr_scaled[complete.cases(expr_scaled), ]
+
+message(paste0("✅ 数据准备完成。输入维度: ", nrow(expr_scaled), " 个基因 x ", ncol(expr_scaled), " 个细胞"))
+
+
+# 3. 运行 SOM
+library(parallel)
+
+# 删除不需要的大型中间变量（比如读取的原始csv或未过滤的矩阵）
+rm(raw_data, temp_matrix) 
+# 强制进行垃圾回收（释放内存）
+gc()
+
+# 检测您的电脑有多少个核，留一个核给系统，其余用于计算
+#num_cores <- detectCores() - 1
+
+# 20x20 = 400 个元基因节点 (Nodes) 
+som_grid <- somgrid(xdim = 20, ydim = 20, topo = "hexagonal")
+data_matrix <- as.matrix(expr_scaled)
+
+message(">>> 正在训练 SOM 神经网络 (可能需要几分钟)...")
+set.seed(123)# 固定随机种子，保证结果可重复
+# 这里的 init 参数不是必须的，但加上更稳健
+som_model <- som(data_matrix, 
+                 grid = som_grid, 
+                 rlen = 100,        # 迭代100次通常足够
+                 alpha = c(0.05, 0.01))
+
+message("✅ SOM 训练完成！2000基因已聚类到 400个元基因节点中。")
+
+# --- E. 定义分组细胞 ---
+# 查看 metadata 的所有列名
+colnames(pc9@meta.data)#根据这个输出结果更改下面与否
+# 确保这里的分组名称与您 metadata 中的一致：看“group”
+osi_cells <- colnames(pc9)[pc9$group == "Osi"]   # 耐药组
+dmso_cells <- colnames(pc9)[pc9$group == "DMSO"] # 对照组
+
+# --- F. 计算每个格子的平均表达量 ---
+# som_model$codes[[1]] 存储了每个格子(Node)的中心向量(Codebook Vector)
+# 维度是: 2500 (Nodes) x 细胞数
+codes <- som_model$codes[[1]]
+
+# 获取对应细胞的列索引
+osi_idx <- which(colnames(expr_scaled) %in% osi_cells)
+dmso_idx <- which(colnames(expr_scaled) %in% dmso_cells)
+
+# 计算每个元基因在两组中的平均活性
+# rowMeans 计算的是每个格子在所有 Osi 细胞里的平均值
+score_osi <- rowMeans(codes[, osi_idx])
+score_dmso <- rowMeans(codes[, dmso_idx])
+
+# --- G. 计算差异得分 (Delta Score) ---
+# Osi Score - DMSO Score
+# 正值(红色) = Osi 特异性高表达
+# 负值(蓝色) = DMSO 特异性高表达
+delta_score <- score_osi - score_dmso
+
+# --- H. 可视化 SOM 图谱 ---
+# 这张图展示了 20x20 的地形图，黄色区域就是我们要找的"耐药高地"
+plot(som_model, type = "property", property = delta_score,
+     main = "Metagene Expression: Osi vs DMSO\n(Red = Upregulated in Osi)",
+     palette.name = colorRampPalette(c("navy", "white", "firebrick")),
+     shape = "straight")
+
+# --- I. 元基因特征聚类 (Meta-clustering) ---
+# 将 2500 个格子聚类成 x 个大的模块 (Signatures)
+message(">>> 正在识别 n 个元基因特征 (Signatures)...")
+
+# 计算格子间的距离
+dist_nodes <- dist(codes)
+# 层次聚类
+hclust_nodes <- hclust(dist_nodes, method = "ward.D2")
+# 切割成x类（需根据实际情况调整）
+k_groups <- 9
+cluster_labels <- cutree(hclust_nodes, k = k_groups)
+
+# --- J. 找到"Osi 特异性"最强的模块 ---
+# 计算这 9 个模块的平均 Delta Score
+module_mean_delta <- tapply(delta_score, cluster_labels, mean)
+print(sort(module_mean_delta, decreasing = TRUE))
+
+# 自动选取得分最高的模块 (最红的那个)
+# 如果您觉得基因太少，可以选 Top 2 的模块
+target_module <- names(which.max(module_mean_delta))
+message(paste0(">>> 锁定耐药特征模块: Module ", target_module))
+
+# --- K. 提取该模块下的所有基因 ---
+# 1. 找到属于该模块的所有格子 ID
+target_nodes <- which(cluster_labels == target_module)
+
+# 2. 找到映射到这些格子里的所有原始基因
+# som_model$unit.classif 记录了每个基因属于哪个格子
+gene_mapping <- som_model$unit.classif
+target_gene_indices <- which(gene_mapping %in% target_nodes)
+final_gene_list <- rownames(expr_scaled)[target_gene_indices]
+
+# --- L. 输出结果与保存 ---
+message("==================================================")
+message(paste0("分析完成！"))
+message(paste0("筛选出的耐药特征模块 (Module ", target_module, ")"))
+message(paste0("包含基因数量: ", length(final_gene_list), " 个"))
+message("==================================================")
+
+# 保存基因列表到文件
+write.csv(final_gene_list, "SOM_Osi_Metagene_Signatures.csv", row.names = FALSE)
+
+# (可选) 可视化这 8 个模块的分布
+# 1. 定义从黄色到紫色的渐变调色板
+# low = yellow, high = purple
+yellow_to_purple_palette <- colorRampPalette(c("purple", "yellow"))
+
+# 2. 绘制底图：显示耐药评分 (delta_score)
+plot(som_model, 
+     type = "property", 
+     property = delta_score, # 这里依然使用评分数据作为底色
+     main = "Drug Resistance Score with 9 Cluster Boundaries\n(Purple = High Resistance, Yellow = Low)",
+     palette.name = yellow_to_purple_palette, # 使用自定义的黄紫调色板
+     shape = "straight")
+
+# 3. 叠加 9 个模块的边界
+# 这条命令会在刚才画好的图上加上黑色的边界线
+add.cluster.boundaries(som_model, cluster_labels)
+
+# 1. (可选) 调整边距：增加顶部边距，给标题腾出上升的空间
+# mar 的四个数字分别代表：下、左、上、右。我们将第3个数字(上)设大一点(比如 5 或 6)
+par(mar = c(5, 4, 6, 2)) 
+
+# 2. 绘制主图：注意把 main 设为空字符串
+plot(som_model, 
+     type = "property", 
+     property = delta_score, 
+     main = "",    # 【关键】这里必须留空，先不画默认标题
+     palette.name = yellow_to_purple_palette, 
+     shape = "straight")
+
+# 3. 叠加边界
+add.cluster.boundaries(som_model, cluster_labels)
+
+# 4. 手动添加标题并上移
+# line 参数控制距离：默认约 1.7。数值越大，标题越往上跑。试一下 3.5 或 4。
+title(main = "Drug Resistance Score with 9 Cluster Boundaries\n(Purple = High Resistance, Yellow = Low)", 
+      line = 3.5,  # 调大这个数字，标题就会远离图片
+      cex.main = 1.2) # 字体大小

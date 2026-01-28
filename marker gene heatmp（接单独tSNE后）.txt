@@ -1,0 +1,50 @@
+# 加载包
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+
+# ==============================================================================
+# 假设您已经运行了上一步的代码，并且有一个名为 osi_obj 的 Seurat 对象
+# 且已经完成了 RunUMAP 和 FindClusters
+# ==============================================================================
+
+# 1. 寻找所有 Cluster 的 Marker 基因
+# ==============================================================================
+# min.pct: 基因在目标群中至少有25%的细胞表达
+# logfc.threshold: 差异倍数(log scale)阈值
+all_markers <- FindAllMarkers(osi_obj, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+
+# 2. 生成 Top 20 Marker 基因表格
+# ==============================================================================
+# 按 avg_log2FC 降序排列，取前20个
+top20_markers <- all_markers %>%
+    group_by(cluster) %>%
+    top_n(n = 20, wt = avg_log2FC)
+
+# 保存为 CSV 文件
+write.csv(top20_markers, "PC9_Osi_Top20_Markers.csv", row.names = FALSE)
+print("Top 20 Markers table saved.")
+
+# 3. 绘制 Top 5 Marker 基因热图
+# ==============================================================================
+# 取前 5 个基因
+top5_markers <- all_markers %>%
+    group_by(cluster) %>%
+    top_n(n = 5, wt = avg_log2FC)
+
+# 绘制热图
+# DoHeatmap 会自动对数据进行 Z-score 标准化
+# group.by 默认就是当前的 ident (cluster)
+p_heatmap <- DoHeatmap(osi_obj, features = top5_markers$gene) +
+    NoLegend() +
+    ggtitle("Heatmap of Top 5 Markers per Cluster")
+
+print(p_heatmap)
+
+# 保存热图
+ggsave("PC9_Osi_Marker_Heatmap.pdf", plot = p_heatmap, width = 10, height = 8)
+
+# ==============================================================================
+# 查看结果预览
+# ==============================================================================
+head(top20_markers)

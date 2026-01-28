@@ -1,0 +1,55 @@
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+
+# ==============================================================================
+# 1. 关键修复：合并数据层 (Fix for Seurat v5)
+# ==============================================================================
+# 切换回 RNA assay
+DefaultAssay(pc9.combined) <- "RNA"
+
+# 【新增步骤】将分散的 counts.DMSO, counts.Osi 等层合并为一个完整的 counts 层
+pc9.combined <- JoinLayers(pc9.combined)
+
+# 重新进行标准化和 Scaling (确保合并后的数据也是归一化过的)
+pc9.combined <- NormalizeData(pc9.combined)
+pc9.combined <- ScaleData(pc9.combined)
+
+# ==============================================================================
+# 2. 寻找 Marker 基因
+# ==============================================================================
+print("正在计算 Marker 基因 (层合并后)...")
+
+# min.pct: 基因至少在25%的细胞中表达
+# logfc.threshold: 差异倍数至少为0.25
+all_markers <- FindAllMarkers(pc9.combined, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+
+# 检查一下是否算出来了 (如果有内容，就说明成功了)
+head(all_markers)
+
+# ==============================================================================
+# 3. 生成 Top 20 表格并保存
+# ==============================================================================
+top20_markers <- all_markers %>%
+    group_by(cluster) %>%
+    top_n(n = 20, wt = avg_log2FC)
+
+write.csv(top20_markers, "PC9_Integrated_Top20_Markers.csv", row.names = FALSE)
+print("表格已保存: PC9_Integrated_Top20_Markers.csv")
+
+# ==============================================================================
+# 4. 绘制 Top 5 热图
+# ==============================================================================
+top5_markers <- all_markers %>%
+    group_by(cluster) %>%
+    top_n(n = 5, wt = avg_log2FC)
+
+# 绘制热图
+# group.by 默认是当前的聚类 ID
+p_heatmap <- DoHeatmap(pc9.combined, features = top5_markers$gene, size = 3) +
+    theme(axis.text.y = element_text(size = 8)) + 
+    ggtitle("Top 5 Markers per Cluster (Integrated Data)")
+
+print(p_heatmap)
+
+ggsave("PC9_Integrated_Marker_Heatmap.pdf", plot = p_heatmap, width = 12, height = 10)

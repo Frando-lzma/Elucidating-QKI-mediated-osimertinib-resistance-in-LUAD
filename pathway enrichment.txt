@@ -1,0 +1,33 @@
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(ggplot2)
+library(dplyr)
+
+# 1. 准备数据 (假设已有 geneList_mRNA 和 geneList_Prot，即排序后的 LFC 向量)
+# geneList_mRNA <- rna_lfc (names 为 ENTREZID)
+# geneList_Prot <- prot_lfc
+
+# 2. GSEA 分析
+gsea_rna <- gseGO(geneList = geneList_mRNA, OrgDb = org.Hs.eg.db, ont = "ALL", pvalueCutoff = 0.05)
+gsea_prot <- gseGO(geneList = geneList_Prot, OrgDb = org.Hs.eg.db, ont = "ALL", pvalueCutoff = 0.05)
+
+# 或者使用 KEGG
+# gsea_rna_kegg <- gseKEGG(geneList = geneList_mRNA, organism = 'hsa')
+# gsea_prot_kegg <- gseKEGG(geneList = geneList_Prot, organism = 'hsa')
+
+# 3. 结果合并与比较
+res_rna <- gsea_rna@result %>% mutate(Source = "mRNA")
+res_prot <- gsea_prot@result %>% mutate(Source = "Protein")
+
+# 找出共同显著的通路
+common_pathways <- intersect(res_rna$ID, res_prot$ID)
+combined_res <- bind_rows(
+  res_rna %>% filter(ID %in% common_pathways),
+  res_prot %>% filter(ID %in% common_pathways)
+)
+
+# 4. 可视化对比
+ggplot(combined_res, aes(x = NES, y = Description, fill = Source)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme_minimal() +
+  labs(title = "Integrated GSEA Analysis: mRNA vs Protein", x = "Normalized Enrichment Score")
